@@ -2,6 +2,11 @@ export default {
   handbook: {
     advancedIslet: "進階",
     notVisited: "未探訪",
+    fruitIndexPill: "果實圖鑑",
+    flowerColorPill: "花色收集",
+    recipeCollectionPill: "食譜收集",
+    creatureCollectionPill: "生物收集",
+    isletVisitPill: "星嶼探訪",
     "candidateFormula": "候選配方",
     "freeCooking": "自由烹飪",
     "isletTierEstimate": "該島檔次未核實，圖中為常見比例。",
@@ -324,6 +329,37 @@ export default {
     "publishHint": "請核對遊戲內資訊後發佈。成功後可在本機關閉或刪除本人發佈。",
     "batchNames": "商品名稱（每件1–15字，最多50件）",
     "batchHint": "每行一件，也可用逗號分隔；自動去重",
+    "catalog": {
+      "checking": "正在核對站內標準商品名稱…",
+      "mismatchTitle": "以下商品名稱未比對到站內標準商品名，請點擊候選名稱矯正：",
+      "clickToCorrect": "點擊矯正為：",
+      "noSuggestions": "未在站內圖鑑找到相近商品名，請核對遊戲內完整名稱。",
+      "invalidSubmitHint": "有 {{count}} 件商品名稱未比對到站內標準商品名，請先依上方提示矯正後再發布。",
+      "suggestionsLabel": "候選商品名稱"
+    },
+    "ocr": {
+      "captureNow": "從遊戲讀取商品",
+      "capturing": "正在辨識畫面…",
+      "hotkeyLabel": "快捷鍵：{{hotkey}}",
+      "pressAnyKey": "請按下新快捷鍵（Esc 取消）",
+      "hotkeyOn": "快捷鍵已開啟",
+      "hotkeyOff": "快捷鍵已關閉",
+      "hint": "在遊戲格連商店靠近商品顯示「購買」時，按 {{hotkey}} 自動讀取商品名並換行追加。",
+      "captured": "已讀取商品：{{name}}",
+      "duplicate": "「{{name}}」已在商品清單中",
+      "noItemFound": "未在遊戲畫面辨識到商品名稱，請靠近商品顯示「購買」後再試。",
+      "failed": "讀取遊戲畫面失敗，請確認遊戲視窗未最小化。",
+      "hotkeyUpdated": "讀取快捷鍵已設為 {{hotkey}}",
+      "hotkeyFailed": "全域快捷鍵 {{hotkey}} 註冊失敗（可能與其他軟體衝突），請點擊修改。",
+      "errors": {
+        "maaUnavailable": "辨識元件尚未初始化，請稍後再試。",
+        "toolkitUnavailable": "視窗尋找元件不可用（缺少 MaaToolkit 執行庫）。",
+        "windowNotFound": "未找到執行中的《星布谷地》遊戲視窗。",
+        "captureFailed": "無法擷取遊戲畫面，請確認遊戲視窗未最小化。",
+        "resourceNotFound": "未找到內建 OCR 模型目錄，請檢查程式檔案是否完整。",
+        "recognitionFailed": "OCR 辨識失敗，請稍後重試。"
+      }
+    },
     "friendRow": "好友菜價 · 第{{count}}組",
     "removeRow": "移除此列",
     "addFriend": "新增一組好友菜價",
@@ -434,6 +470,7 @@ export default {
     workbenchSaveFailed: '收藏進度儲存失敗。本次變更可能在關閉用戶端後遺失。',
     confirm: '確定',
     cancel: '取消',
+    done: '完成',
     undo: '復原',
     save: '儲存',
     delete: '刪除',
@@ -476,9 +513,26 @@ export default {
     close: '關閉',
   },
 
+  // 主視窗置頂（Pin）
+  windowPin: {
+    title: '視窗置頂',
+    pinned: '已置頂',
+    enable: '常駐最前',
+    hint: '視窗化 / 無邊框全螢幕下會浮在遊戲之上；獨佔全螢幕由系統接管，無法覆蓋。',
+    clickThrough: '置頂視窗點擊穿透',
+    clickThroughHint: '開啟後點擊直接落到下面的遊戲（擺作物、點好感度都不會被視窗吃掉），穿透只在置頂時生效。',
+    opacity: '不透明度',
+    altTitle: '置頂後視窗預設點擊穿透',
+    altHintBefore: '按住',
+    altHintAfter: '即可臨時操作視窗（拖動、調不透明度、取消置頂），放開後立刻恢復穿透。',
+    noPersistHint: '置頂與不透明度不會被儲存，重新啟動後恢復。',
+    clickThroughRemembered: '「點擊穿透」開關會被記住。',
+  },
+
   // 設定
   settings: {
     title: '設定',
+    autoSaveHint: '所有變更自動儲存',
     appearance: '外觀',
     aiAssistant: 'AI 助手',
     hotkeys: '快捷鍵',
@@ -576,18 +630,15 @@ export default {
     helpImproveSoftware: '協助改進軟體',
     helpImproveSoftwareHint:
       '向 Sentry 傳送崩潰、任務統計及失敗任務的相關日誌與錯誤截圖，協助排查問題。日誌和截圖可能包含遊戲帳號資訊，可隨時關閉。',
-    helpImproveDiagnostics: '錯誤與執行診斷',
+    helpImproveDiagnostics: '錯誤與崩潰診斷',
     helpImproveDiagnosticsHint:
-      '向 Sentry 傳送崩潰、任務統計及失敗任務的相關日誌與錯誤截圖（自動遮罩右下角 UID），協助排查問題。',
-    helpImproveRouteTelemetry: '路線與座標調優',
-    helpImproveRouteTelemetryHint:
-      '回報跑圖路線各航點的到達偏移、脫困與採集互動統計，用於分析易卡點位並持續微調座標。',
-    helpImproveCoastalSamples: '海岸與天氣視覺採樣',
+      '回報崩潰堆疊、任務鏈路及失敗任務的日誌與錯誤截圖（自動遮罩右下角 UID），用於快速定位故障。',
+    helpImproveUsageTelemetry: '匿名功能與效能統計',
+    helpImproveUsageTelemetryHint:
+      '回報不含 UID、路徑或聊天內容的任務成敗、釣魚/砍樹效率與解析度/推論後端統計（每台裝置每日最多 24 條），用於衡量版本品質。',
+    helpImproveCoastalSamples: '視覺場景採樣',
     helpImproveCoastalSamplesHint:
-      '在海岸巡航釣魚期間低頻上傳已遮罩右下角 UID 的海岸與天氣截圖（每台裝置每日最多 5 張），用於持續最佳化不同天氣、晝夜與魚影的識別。',
-    helpImproveBlessingStats: '祝福閃光統計',
-    helpImproveBlessingStatsHint:
-      '匿名回報滿級顏色次數和刷噗靈產出，協助確認彩色機率與最佳化推薦策略，不含 UID 或裝置資訊。',
+      '在釣魚與白線路線任務中低頻上傳已遮罩右下角 UID 的關鍵幀截圖（每台裝置每日最多 8 張，優先異常與暗光場景），用於持續最佳化魚影與白線識別模型。',
     helpImproveSoftwareDisabledHint: '目前為除錯 / 開發版本，已停用匿名資料回報',
     maxLogsPerInstance: '每個實例保留的日誌上限',
     maxLogsPerInstanceHint: '超出上限會自動丟棄最舊的日誌（建議 500～2000）',
@@ -605,7 +656,10 @@ export default {
     fishingOverlayHint: '在遊戲畫面上疊加半透明即時釣魚日報，自動排除在截圖辨識之外，不影響視覺偵測與自動點擊',
     fishingOverlayShowMode: '顯示時機',
     fishingOverlayShowWhenFishing: '僅釣魚掛機時顯示',
-    fishingOverlayShowAlways: '常駐顯示（方便預覽）',
+    fishingOverlayShowAlways: '遊戲執行時常駐',
+    fishingOverlayGameOnlyHint: '僅在偵測到遊戲視窗且未最小化時自動顯示；未開遊戲時可暫時開啟桌面預覽調整樣式',
+    fishingOverlayStartPreview: '桌面預覽',
+    fishingOverlayStopPreview: '結束預覽',
     fishingOverlayPosition: '懸浮窗位置',
     fishingOverlayPosTopLeft: '左上',
     fishingOverlayPosTopCenter: '頂部置中',
@@ -1009,7 +1063,7 @@ export default {
     collapse: '摺疊上方面板',
     scrollToLogs: '查看日誌',
     freeOpenSourceNotice:
-      '【免費開源聲明】MaaPetit 完全免費開源，官方從未在閒魚/淘寶等任何平台販售，若您為付費購買請立即申請退款並檢舉賣家！官方儲存庫：https://github.com/architect9331/MaaPetit · 官方 QQ 群：1131051992 / 1139251633 / 1129074063',
+      '【免費開源聲明】MaaPetit 完全免費開源，官方從未在閒魚/淘寶等任何平台販售，若您為付費購買請立即申請退款並檢舉賣家！官方儲存庫：https://github.com/architect9331/MaaPetit · 官方 QQ 群：1131051992 / 1139251633 / 1129074063 / 1140330401',
     // 日誌訊息
     messages: {
       // 連接訊息
@@ -1082,7 +1136,7 @@ export default {
     freeNoticeTitle: '免費開源防詐騙聲明',
     freeNoticeBody:
       'MaaPetit 完全免費開源，官方從未在閒魚、淘寶、拼多多等任何平台販售，也不存在付費卡密或啟用碼。如果您是透過付費購買取得的本軟體，請立即申請退款並檢舉賣家！',
-    freeNoticeChannels: '官方 QQ 群：1131051992 / 1139251633 / 1129074063 · 官方儲存庫：',
+    freeNoticeChannels: '官方 QQ 群：1131051992 / 1139251633 / 1129074063 / 1140330401 · 官方儲存庫：',
     freeNoticeMirrorNote:
       '註：Mirror醬 僅為可選第三方高速下載通道，軟體本體 100% 免費，與任何收費商家無關。',
   },
@@ -1225,6 +1279,7 @@ export default {
 
   // 設定自我修復提示
   config: {
+    spotFishingRetired: '已從以下自動流程移除定點釣魚：{{names}}。若原先勾選了定點釣魚且沒有其他可執行的一般任務，已停用輔助操作和排程。請確認後再啟用。',
     recoveredFromBackup: '設定檔已損壞，已自動還原到 {{time}} 的備份',
     recoveryFailed: '設定檔已損壞且沒有可用的備份，已重設為預設設定',
   },
@@ -1834,7 +1889,7 @@ export default {
     freeNoticeBody:
       'MaaPetit 完全免費開源，官方從未在閒魚、淘寶、拼多多等任何平台販售，也不存在付費卡密或啟用碼。如果您是透過付費購買取得的本軟體，請立即申請退款並檢舉賣家！',
     freeNoticeChannels:
-      '官方儲存庫：https://github.com/architect9331/MaaPetit · 官方 QQ 群：1131051992 / 1139251633 / 1129074063',
+      '官方儲存庫：https://github.com/architect9331/MaaPetit · 官方 QQ 群：1131051992 / 1139251633 / 1129074063 / 1140330401',
     freeNoticeMirrorNote:
       '註：Mirror醬 僅為可選第三方高速下載通道，軟體本體 100% 免費，與任何收費商家無關。',
     disclaimerBody: 'MaaPetit 是非官方的開源工具，與遊戲開發商無關。它僅透過截圖和模擬鍵鼠操作《星布谷地》，不修改遊戲檔案，也不讀寫記憶體，但第三方工具仍可能不符合遊戲規範。',
@@ -1845,8 +1900,6 @@ export default {
     groupDailyDetail: '每日 06:00 更新：月卡、活動簽到、免費轉盤券、守耕稻草人、星訂單、格連菜市、星空街市、小街角、飛件箱與絡米足跡領獎',
     groupMarketTitle: '格連菜市獨立查價',
     groupMarketDetail: '每日 12:00 / 20:00 菜價更新後可單獨執行，依漲價門檻自動出貨',
-    groupFishingTitle: '定點自動釣魚',
-    groupFishingDetail: '面向水面手持釣竿後自動拋竿、偵測咬鉤並提竿收線',
     preparePrompt: '開始前請確認：',
     prepareItem1: '遊戲畫面保持 16:9（推薦 1920×1080 或 1280×720 視窗／無邊框），關閉 HDR 與濾鏡覆蓋層。',
     prepareItem2: '已在任務選項中核對「手機鍵 / 地圖鍵 / 背包鍵 / 互動鍵」與遊戲內一致。',
@@ -1860,7 +1913,7 @@ export default {
     welcomeTitle: '歡迎使用 MaaPetit',
     welcomeSubtitle: '《星布谷地》桌面自動化與種植規劃夥伴，完成 {{count}} 步即可開始日常掛機。',
     githubRepo: 'GitHub 官方儲存庫',
-    qqGroup: '官方 QQ 群：1131051992 / 1139251633 / 1129074063',
+    qqGroup: '官方 QQ 群：1131051992 / 1139251633 / 1129074063 / 1140330401',
     agreeContinue: '同意並繼續',
     createQueueTitle: '建立第一個任務佇列',
     recommended: '推薦',
@@ -2064,7 +2117,6 @@ export default {
     foregroundOnlyShortHint: '背景執行模式僅支援純介面領獎類任務，切回「自動暫停」或「回到遊戲」後可用',
     foregroundOnlyDetailHint: '目前處於「背景執行」模式，該任務需要前景鍵鼠／視角控制；請在設定中將「遊戲離開前景時」切回「自動暫停」或「回到遊戲」後使用。',
     foregroundSkippedLog: '「{{taskName}}」僅支援前景模式，已在背景模式下跳過',
-    fishingBusy: '正在釣魚，請先停止釣魚。',
     wardrobeBusy: '衣櫃正在讀取，請先停止衣櫃讀取。',
     untitledWindow: '(無標題)',
     helpTipLabel: '說明',
@@ -2117,7 +2169,6 @@ export default {
       daily_routine: '一條龍執行中斷：請確認遊戲視窗處於可辨識狀態（建議使用 16:9 視窗或無邊框全螢幕，關閉 HDR／濾鏡，並核對手機鍵位）。',
       crop_market_check: '格連菜市任務未完成：請確認已解鎖格連菜市並設定正確的地圖鍵與互動鍵。',
       galactic_bazaar_daily: '星空街市日常未完成：請確認地圖已解鎖星空街市且處於可傳送狀態。',
-      fishing_spot: '定點自動釣魚已中斷：請面向水面站定、手持釣竿並確保背包留有空位。',
       beachcombing:
         '海岸巡邏自動趕海已中斷：請站在開闊海岸沙灘或淺灘、確認工具輪盤已擁有趕海鉗，並確保背包留有空位。',
     },
@@ -2309,6 +2360,13 @@ export default {
     formKing: '2×2 夢幻果王',
     formRadiant: '煥彩果王誘變陣',
     otherCropShort: '異種',
+    cellGiant: '豐碩',
+    cellAlien: '奇異',
+    cellEmpty: '留空',
+    cellPending: '待衝',
+    cellKingShort: '王',
+    cellGiantShort: '豐',
+    cellAlienShort: '奇',
     formGiantDesc: '周圍同種 ≥3 株時巨大化權重額外 +10（每株 +5）；但同種密集會增加蟲害分，建議派雲果／綿朵莉看守作物園或堅持每日澆水。',
     formAlienDesc: '棋盤式異種混種：周圍每多 1 株異種奇異權重 +5，異種 ≥3 株直接防蟲 -20；若再施 1 次肥，奇異權重額外 +10。',
     formKingDesc: '種植 6 級解鎖：在 2×2 四格內同時保留 1 株已成熟的「同類豐碩」＋ 1 株已成熟的「同類奇異」，剩餘格種同類成熟即有機會合出夢幻果王。',
@@ -2457,6 +2515,7 @@ export default {
       settings: '設定',
       expandSidebar: '展開側邊欄',
       collapseSidebar: '收起側邊欄',
+      newInstance: '新增自動流',
       running: '執行中',
     },
     status: {
@@ -2471,6 +2530,8 @@ export default {
       logsDrawer: '執行日誌',
       expandLogs: '展開日誌',
       collapseLogs: '收起日誌',
+      selectedRunInOrder: '{{selected}}/{{total}} 已選 · 依序執行',
+      completedProgress: '已完成 {{completed}}/{{total}}',
     },
     hotkey: {
       recording: '請按下按鍵...',

@@ -2,6 +2,11 @@ export default {
   handbook: {
     advancedIslet: "上級",
     notVisited: "未訪問",
+    fruitIndexPill: "果実図鑑",
+    flowerColorPill: "花色収集",
+    recipeCollectionPill: "レシピ収集",
+    creatureCollectionPill: "生き物収集",
+    isletVisitPill: "星島探訪",
     "candidateFormula": "候補レシピ",
     "freeCooking": "自由調理",
     "isletTierEstimate": "この島の比率は未確認です。図は一般的な比率です。",
@@ -324,6 +329,37 @@ export default {
     "publishHint": "ゲーム内の情報を確認して投稿してください。自分の投稿はこの端末から管理できます。",
     "batchNames": "商品名（各1〜15文字・最大50件）",
     "batchHint": "改行またはカンマで区切ります。重複は除外します",
+    "catalog": {
+      "checking": "標準商品名と照合しています…",
+      "mismatchTitle": "以下の商品名は標準カタログと一致しません。候補をクリックして修正してください：",
+      "clickToCorrect": "候補に置換：",
+      "noSuggestions": "近い商品名が見つかりません。ゲーム内の正式名称を確認してください。",
+      "invalidSubmitHint": "{{count}}件の商品名が標準カタログと一致しません。上の候補から修正してから投稿してください。",
+      "suggestionsLabel": "商品名の候補"
+    },
+    "ocr": {
+      "captureNow": "ゲーム画面から読取",
+      "capturing": "認識中…",
+      "hotkeyLabel": "ショートカット：{{hotkey}}",
+      "pressAnyKey": "新しいキーを押してください（Escで中止）",
+      "hotkeyOn": "ショートカット有効",
+      "hotkeyOff": "ショートカット無効",
+      "hint": "グレン商店で「購入」表示が出ている商品の前で {{hotkey}} を押すと、商品名を改行して自動追加します。",
+      "captured": "商品名を読み取りました：{{name}}",
+      "duplicate": "「{{name}}」はすでにリストにあります",
+      "noItemFound": "ゲーム画面から商品名を認識できませんでした。「購入」表示が出ている状態で再試行してください。",
+      "failed": "ゲーム画面の取得に失敗しました。ウィンドウが最小化されていないか確認してください。",
+      "hotkeyUpdated": "読み取りショートカットを {{hotkey}} に変更しました",
+      "hotkeyFailed": "グローバルショートカット {{hotkey}} の登録に失敗しました（他アプリと競合している可能性があります）。クリックして変更してください。",
+      "errors": {
+        "maaUnavailable": "認識エンジンが未初期化です。しばらくしてから再試行してください。",
+        "toolkitUnavailable": "ウィンドウ検出ライブラリが利用できません（MaaToolkit が不足しています）。",
+        "windowNotFound": "起動中のゲームウィンドウが見つかりません。",
+        "captureFailed": "ゲーム画面を取得できませんでした。ウィンドウが最小化されていないか確認してください。",
+        "resourceNotFound": "内蔵 OCR モデルが見つかりません。インストールファイルを確認してください。",
+        "recognitionFailed": "OCR 認識に失敗しました。もう一度お試しください。"
+      }
+    },
     "friendRow": "フレンド価格・{{count}}組目",
     "removeRow": "行を削除",
     "addFriend": "フレンド価格を追加",
@@ -434,6 +470,7 @@ export default {
     workbenchSaveFailed: 'コレクションの進捗を保存できませんでした。アプリを閉じると今回の変更が失われる可能性があります。',
     confirm: '確定',
     cancel: 'キャンセル',
+    done: '完了',
     undo: '元に戻す',
     save: '保存',
     delete: '削除',
@@ -476,9 +513,26 @@ export default {
     close: '閉じる',
   },
 
+  // メインウィンドウの最前面固定（Pin）
+  windowPin: {
+    title: 'ウィンドウを最前面に固定',
+    pinned: '最前面に固定中',
+    enable: '常に最前面',
+    hint: 'ウィンドウ表示 / ボーダーレス全画面ならゲームの上に表示されます。排他全画面はシステムが占有するため上に重ねられません。',
+    clickThrough: '固定中のマウス透過',
+    clickThroughHint: 'クリックはそのまま下のゲームに届きます（作物の設置や好感度のタップも遮りません）。固定中のみ有効です。',
+    opacity: '不透明度',
+    altTitle: '固定中は既定でマウス透過になります',
+    altHintBefore: '',
+    altHintAfter: 'を押している間だけ操作できます（移動・不透明度の調整・固定解除）。離すとすぐにマウス透過へ戻ります。',
+    noPersistHint: '固定状態と不透明度は保存されません。',
+    clickThroughRemembered: 'マウス透過の設定だけが記憶されます。',
+  },
+
   // 設定
   settings: {
     title: '設定',
+    autoSaveHint: 'すべての変更は自動保存されます',
     appearance: '外観',
     aiAssistant: 'AI アシスタント',
     hotkeys: 'ショートカットキー',
@@ -577,18 +631,15 @@ export default {
     helpImproveSoftware: 'ソフトウェアの改善に協力',
     helpImproveSoftwareHint:
       'クラッシュ、タスク統計、失敗したタスクの関連ログとエラースクリーンショットを Sentry に送信し、問題の調査に役立てます。ログや画像にはゲームのアカウント情報が含まれる場合があります。いつでも無効にできます。',
-    helpImproveDiagnostics: 'エラーと実行診断',
+    helpImproveDiagnostics: 'エラーとクラッシュ診断',
     helpImproveDiagnosticsHint:
-      'クラッシュ、タスク統計、失敗したタスクのログとスクリーンショット（UID マスク済み）を Sentry に送信して問題調査に役立てます。',
-    helpImproveRouteTelemetry: 'ルートと座標の最適化',
-    helpImproveRouteTelemetryHint:
-      'ルート各ポイントの到達ズレ、スタック復帰、採集統計を送信し、引っかかりやすい場所の分析と座標の微調整に役立てます。',
-    helpImproveCoastalSamples: '海岸・天候の視覚サンプリング',
+      'クラッシュ情報、タスクトレース、失敗時のログとスクリーンショット（右下 UID マスク済み）を送信して問題調査に役立てます。',
+    helpImproveUsageTelemetry: '匿名機能・パフォーマンス統計',
+    helpImproveUsageTelemetryHint:
+      'UID やパスを含まないタスク成否、釣り・伐採効率、解像度や推論バックエンド統計を送信（1 端末あたり 1 日最大 24 件）し、品質改善に役立てます。',
+    helpImproveCoastalSamples: '視覚シーンサンプリング',
     helpImproveCoastalSamplesHint:
-      '海岸巡回釣り中に右下 UID をマスクしたスクリーンショットを低頻度で送信（1 端末あたり 1 日最大 5 枚）し、天候・時間帯・魚影の認識精度向上に役立てます。',
-    helpImproveBlessingStats: '祝福の輝き統計',
-    helpImproveBlessingStatsHint:
-      '最大レベルの色回数とプーリン獲得量を匿名で送信し、虹色確率の確認と推奨戦略の改善に役立てます（UID や端末情報は含まれません）。',
+      '釣りや白線ルート実行中に右下 UID をマスクしたキーフレーム画像を低頻度で送信（1 端末あたり 1 日最大 8 枚、異常・暗所優先）し、魚影や白線認識モデルの改善に役立てます。',
     helpImproveSoftwareDisabledHint: 'デバッグ / 開発版のため、匿名データ送信は無効になっています',
     maxLogsPerInstance: 'インスタンスあたりのログ上限',
     maxLogsPerInstanceHint: '上限を超えると古いログから自動的に破棄します（推奨 500～2000）',
@@ -606,7 +657,10 @@ export default {
     fishingOverlayHint: 'ゲーム画面上に半透明のリアルタイム釣りレポートを表示します。キャプチャから除外されるため画像認識や自動クリックに影響しません。',
     fishingOverlayShowMode: '表示タイミング',
     fishingOverlayShowWhenFishing: '釣り実行中のみ表示',
-    fishingOverlayShowAlways: '常時表示（プレビュー）',
+    fishingOverlayShowAlways: 'ゲーム起動中は常時表示',
+    fishingOverlayGameOnlyHint: 'ゲームウィンドウが起動中かつ最小化されていない時のみ自動表示します。未起動時はデスクトッププレビューで外観を調整できます。',
+    fishingOverlayStartPreview: 'デスクトッププレビュー',
+    fishingOverlayStopPreview: 'プレビュー終了',
     fishingOverlayPosition: '表示位置',
     fishingOverlayPosTopLeft: '左上',
     fishingOverlayPosTopCenter: '上中央',
@@ -1026,7 +1080,7 @@ export default {
     collapse: '上部パネルを折りたたむ',
     scrollToLogs: 'ログを表示',
     freeOpenSourceNotice:
-      '【無料オープンソース宣言】MaaPetit は完全無料のオープンソースソフトであり、公式による販売は一切行っていません。有料で購入された場合は直ちに返金申請・通報を行ってください。公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式 QQ グループ：1131051992 / 1139251633 / 1129074063',
+      '【無料オープンソース宣言】MaaPetit は完全無料のオープンソースソフトであり、公式による販売は一切行っていません。有料で購入された場合は直ちに返金申請・通報を行ってください。公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式 QQ グループ：1131051992 / 1139251633 / 1129074063 / 1140330401',
     // ログメッセージ
     messages: {
       // 接続メッセージ
@@ -1101,7 +1155,7 @@ export default {
     freeNoticeTitle: '無料オープンソース・転売防止のお知らせ',
     freeNoticeBody:
       'MaaPetit は完全無料のオープンソースツールです。公式がフリマアプリや通販サイト等で有償販売したり、有料ライセンスキーを発行したりすることは一切ありません。有料で購入された場合は、直ちに返金申請および出品者の通報を行ってください。',
-    freeNoticeChannels: '公式 QQ グループ：1131051992 / 1139251633 / 1129074063 · 公式リポジトリ：',
+    freeNoticeChannels: '公式 QQ グループ：1131051992 / 1139251633 / 1129074063 / 1140330401 · 公式リポジトリ：',
     freeNoticeMirrorNote:
       '※ MirrorChyan は任意のサードパーティ高速ダウンロードミラーであり、ソフト本体は 100% 無料です。',
   },
@@ -1249,6 +1303,7 @@ export default {
 
   // 設定の自動修復通知
   config: {
+    spotFishingRetired: '次のフローから定点釣りを削除しました：{{names}}。定点釣りが有効で、他に実行可能な通常タスクがない場合、補助操作とスケジュールを無効にしました。確認してから再度有効にしてください。',
     recoveredFromBackup:
       '設定ファイルが破損していたため、{{time}} のバックアップから自動的に復元しました',
     recoveryFailed:
@@ -1876,7 +1931,7 @@ export default {
     freeNoticeBody:
       'MaaPetit は完全無料のオープンソースツールです。公式がフリマアプリや通販サイト等で有償販売したり、有料ライセンスキーを発行したりすることは一切ありません。有料で購入された場合は、直ちに返金申請および出品者の通報を行ってください。',
     freeNoticeChannels:
-      '公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式 QQ グループ：1131051992 / 1139251633 / 1129074063',
+      '公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式 QQ グループ：1131051992 / 1139251633 / 1129074063 / 1140330401',
     freeNoticeMirrorNote:
       '※ MirrorChyan は任意のサードパーティ高速ダウンロードミラーであり、ソフト本体は 100% 無料です。',
     disclaimerBody: 'MaaPetit はゲーム開発元とは無関係の非公式オープンソースツールです。スクリーンショットと疑似入力のみを用いてプチプラネットを操作し、ゲームファイルの改変やメモリ読み書きは一切行いませんが、サードパーティツールの利用はゲーム規約に抵触する可能性があります。',
@@ -1887,8 +1942,6 @@ export default {
     groupDailyDetail: '毎日 06:00 更新：月パス、イベントログボ、無料ルーレット券、畑のかかし、スターエクスプレス、グレンの市場、銀河バザール、リトルコーナー、ポスト、ルーミの足跡報酬',
     groupMarketTitle: 'グレンの市場 相場チェック',
     groupMarketDetail: '毎日 12:00 / 20:00 の価格更新後に単独実行し、目標倍率以上で自動出荷',
-    groupFishingTitle: '定点自動釣り',
-    groupFishingDetail: '水辺に向かって釣り竿を構えると、自動でキャスト・ヒット検知・巻き上げを行います',
     preparePrompt: '開始前に以下をご確認ください：',
     prepareItem1: 'ゲーム画面は 16:9（1920×1080 または 1280×720 のウィンドウ／ボーダレス推奨）に保ち、HDR やフィルターオーバーレイをオフにしてください。',
     prepareItem2: 'タスク設定の「スマホキー / マップキー / バッグキー / 決定キー」がゲーム内のキー割り当てと一致しているか確認してください。',
@@ -1902,7 +1955,7 @@ export default {
     welcomeTitle: 'MaaPetit へようこそ',
     welcomeSubtitle: 'プチプラネット向け自動化・栽培プランナー。{{count}} ステップで準備完了です。',
     githubRepo: '公式 GitHub リポジトリ',
-    qqGroup: '公式 QQ グループ：1131051992 / 1139251633 / 1129074063',
+    qqGroup: '公式 QQ グループ：1131051992 / 1139251633 / 1129074063 / 1140330401',
     agreeContinue: '同意して続行',
     createQueueTitle: '最初のタスクキューを作成',
     recommended: 'おすすめ',
@@ -2106,7 +2159,6 @@ export default {
     foregroundOnlyShortHint: 'バックグラウンドモードでは純粋な UI 受取系タスクのみ動作します。「自動一時停止」または「ゲームに復帰」に戻すと利用できます',
     foregroundOnlyDetailHint: '現在「バックグラウンド実行」モードです。このタスクにはフォアグラウンドでのマウス・キーボード／視点操作が必要です。設定の「ゲームが非アクティブになった時」を「自動一時停止」または「ゲームに復帰」に切り替えてください。',
     foregroundSkippedLog: '「{{taskName}}」はフォアグラウンド専用のため、バックグラウンドモードではスキップされました',
-    fishingBusy: '現在釣りを実行中です。先に釣りを停止してください。',
     wardrobeBusy: 'クローゼットを読み取り中です。先に読み取りを停止してください。',
     untitledWindow: '(タイトルなし)',
     helpTipLabel: '詳細',
@@ -2159,7 +2211,6 @@ export default {
       daily_routine: '日課一括処理が中断されました：ゲームウィンドウが認識可能な状態か確認し（16:9 ウィンドウ／ボーダレス推奨、HDR・フィルター OFF）、スマホキー設定を見直してください。',
       crop_market_check: 'グレンの市場タスクが未完了です：グレンの市場が解放済みか、マップキーと決定キーがゲーム内設定と一致しているか確認してください。',
       galactic_bazaar_daily: '銀河バザール日課が未完了です：マップ上で銀河バザールが解放され、ワープ可能な状態か確認してください。',
-      fishing_spot: '定点自動釣りが中断されました：水辺に向かって立ち、釣り竿を手持ちにし、バッグに空きがあることを確認してください。',
       beachcombing:
         '海岸巡回自動磯遊びが中断されました：開けた砂浜または浅瀬に立ち、ツールホイールに潮干狩りトングがあることとバッグの空きを確認してください。',
     },
@@ -2351,6 +2402,13 @@ export default {
     formKing: '2×2 夢幻フルーツキング',
     formRadiant: '輝くフルーツキング誘発陣',
     otherCropShort: '別種',
+    cellGiant: '豊作',
+    cellAlien: '奇異',
+    cellEmpty: '空欄',
+    cellPending: '候補',
+    cellKingShort: '王',
+    cellGiantShort: '豊',
+    cellAlienShort: '奇',
     formGiantDesc: '周囲に同種が 3 株以上あると巨大化の重みが +10（1 株につき +5）されます。ただし同種密集は虫害リスクが上がるため、ユングォ／ミェンドゥオリに管理を任せるか毎日の水やりを徹底しましょう。',
     formAlienDesc: 'チェッカーボード状の混植：周囲の別種 1 株ごとに変異重み +5、別種 3 株以上で虫害リスク -20。さらに肥料を 1 回与えると変異重みが +10 されます。',
     formKingDesc: '栽培 Lv.6 で解放：2×2 の 4 マス内に成熟した「同種の豊作」1 株と「同種の変異」1 株を残し、残りのマスに同種を植えて成熟させると確率で夢幻フルーツキングに合体します。',
@@ -2499,6 +2557,7 @@ export default {
       settings: '設定',
       expandSidebar: 'サイドバーを展開',
       collapseSidebar: 'サイドバーを折りたたむ',
+      newInstance: '新規フロー',
       running: '実行中',
     },
     status: {
@@ -2513,6 +2572,8 @@ export default {
       logsDrawer: '実行ログ',
       expandLogs: 'ログを展開',
       collapseLogs: 'ログを折りたたむ',
+      selectedRunInOrder: '{{selected}}/{{total}} 選択中・順番に実行',
+      completedProgress: '完了 {{completed}}/{{total}}',
     },
     hotkey: {
       recording: 'キーを押してください...',

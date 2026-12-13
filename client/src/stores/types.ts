@@ -18,6 +18,7 @@ import type {
   ExternalNotificationDeliverySettings,
   ExternalNotificationSettings,
   FishingOverlaySettings,
+  WindowPinSettings,
   DebugOverlaySettings,
 } from '@/types/config';
 import type {
@@ -197,14 +198,12 @@ export interface AppState {
   logRetentionConfigured: boolean;
   lastLogCleanupAt: number;
   lastCacheCleanupAt: number;
-  /** 是否开启错误与运行诊断上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启错误与崩溃诊断上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
   helpImproveSoftware: boolean;
-  /** 是否开启路线与坐标调优数据上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
-  helpImproveRouteTelemetry: boolean;
-  /** 是否开启海岸与天气视觉采样上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启匿名功能与性能统计上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  helpImproveUsageTelemetry: boolean;
+  /** 是否开启视觉场景采样上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
   helpImproveCoastalSamples: boolean;
-  /** 是否开启祝福闪光匿名统计上报（帮助改进软件），默认 true */
-  helpImproveBlessingStats: boolean;
   customAccents: CustomAccent[];
   setTheme: (theme: Theme) => void;
   setAccentColor: (accent: AccentColor) => void;
@@ -218,9 +217,8 @@ export interface AppState {
   setLastLogCleanupAt: (timestamp: number) => void;
   setLastCacheCleanupAt: (timestamp: number) => void;
   setHelpImproveSoftware: (enabled: boolean) => void;
-  setHelpImproveRouteTelemetry: (enabled: boolean) => void;
+  setHelpImproveUsageTelemetry: (enabled: boolean) => void;
   setHelpImproveCoastalSamples: (enabled: boolean) => void;
-  setHelpImproveBlessingStats: (enabled: boolean) => void;
   addCustomAccent: (accent: CustomAccent) => void;
   updateCustomAccent: (id: string, accent: CustomAccent) => void;
   removeCustomAccent: (id: string) => void;
@@ -347,7 +345,7 @@ export interface AppState {
   resolveI18nText: (text: string | undefined, lang: string) => string;
 
   // 配置导入
-  importConfig: (config: MxuConfig, options?: ImportConfigOptions) => void;
+  importConfig: (config: MxuConfig, options?: ImportConfigOptions) => string[];
 
   // MaaFramework 状态
   maaInitialized: boolean;
@@ -541,8 +539,16 @@ export interface AppState {
 
   // 钓鱼数据悬浮窗设置（屏幕半透明 HUD）
   fishingOverlay: FishingOverlaySettings;
+  fishingOverlayPreview: boolean;
+  fishingOverlayPreviewResetNonce: number;
   setFishingOverlay: (patch: Partial<FishingOverlaySettings>) => void;
+  setFishingOverlayPreview: (preview: boolean) => void;
+  bumpFishingOverlayPreviewReset: () => void;
   resetFishingOverlayPosition: () => void;
+
+  // 主窗口置顶（Pin）与置顶态透明度
+  windowPin: WindowPinSettings;
+  setWindowPin: (patch: Partial<WindowPinSettings>) => void;
 
   // 是否为开机自启动模式（无人值守，跳过阻塞式弹窗）
   isAutoStartMode: boolean;

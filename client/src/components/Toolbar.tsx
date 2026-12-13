@@ -21,6 +21,7 @@ import {
   isTaskCompatible,
 } from '@/stores/helpers';
 import { maaService } from '@/services/maaService';
+import { syncDisplayProfile } from '@/services/displayProfileService';
 import { buildTaskOptionSummary } from '@/services/telemetryService';
 import { collectPasswordPlaintextsFromRunnableTasks } from '@/utils/passwordOptionValues';
 import clsx from 'clsx';
@@ -74,7 +75,6 @@ import {
   type AutoConnectPhase,
 } from '@/services/taskStartService';
 import { reserveDailyWindow } from '@/services/explorationService';
-import { fishingBusy } from '@/services/fishingService';
 import { isTaskSelectedForRun, filterTasksForRun } from '@/utils/taskRunFilter';
 import { isTaskAvailable } from '@/utils/developerTasks';
 import { isTauri } from '@/utils/paths';
@@ -409,7 +409,6 @@ export function Toolbar({
         return 'failed';
       };
 
-      if (fishingBusy()) return failStart(t('taskRuntime.fishingBusy'));
 
       // UID is confirmed inside the game task before consulting period state.
       const candidates = filterTasksForRun(targetTasks, { startFromTaskId, singleTaskId });
@@ -588,7 +587,6 @@ export function Toolbar({
       let releaseWindowHold: (() => Promise<void>) | undefined;
       let markedConnecting = false;
       try {
-        if (fishingBusy()) throw new Error(t('taskRuntime.fishingBusy'));
         releaseExploration = await reserveDailyWindow();
         // 在后端登记占用，桌面端空闲断开会跳过正在开始任务的实例（包括 WebUI 发起的）
         releaseWindowHold = await maaService.holdWindow(targetId).catch((err) => {
@@ -1138,6 +1136,7 @@ export function Toolbar({
                 unlistenCb?.();
                 unlistenState?.();
                 setInstanceConnectionStatus(targetId, 'Connected');
+                void syncDisplayProfile(targetId);
                 resolve(true);
               };
 
@@ -1332,6 +1331,10 @@ export function Toolbar({
         }
 
         log.info(`实例 ${targetInstance.name}: 开始执行任务, 数量: ${runnableTasks.length}`);
+
+        // 每个自动流开始时识别一次画面比例并写入设置；下面的 pipeline override
+        // 会读取更新后的设置，Agent 侧只读取不再反复回写配置。
+        await syncDisplayProfile(targetId);
 
         const taskConfigs: TaskConfig[] = runnableTasks.map(
           ({ selectedTask, taskDef, specialTask }) => {

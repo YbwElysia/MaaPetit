@@ -179,16 +179,18 @@ def running():
     """Whether the app holds the config. Unknown counts as running, so writes stay safe."""
     if os.name == "nt":
         try:
+            # tasklist can use the Windows code page even in Python's UTF-8 mode.
+            # Only the ASCII image name is needed, so keep the output as bytes.
             res = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq MaaPetit.exe", "/NH"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, timeout=10,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         except (OSError, subprocess.SubprocessError):
             return True
-        if res.returncode != 0:
+        if res.returncode != 0 or not res.stdout:
             return True
-        return "maapetit.exe" in res.stdout.lower()
+        return b"maapetit.exe" in res.stdout.lower()
     if sys.platform.startswith("linux"):
         return _linux_running()
     return True
@@ -332,7 +334,7 @@ def get_setup_status(_):
         "version": interface["version"], "app_running": is_running, "config_exists": config is not None,
         "can_write": ALLOW_WRITE and not is_running and config is not None, "write_enabled": ALLOW_WRITE,
         "first_run_notice_confirmed": False, "pages": [],
-        "requirements": ["游戏画面为 16:9 窗口模式，推荐 1920×1080 或 1280×720",
+        "requirements": ["游戏画面为 16:9 窗口模式（推荐 1920×1080 或 1280×720）、16:10 全屏或 21:9 超宽屏；画面配置会按窗口分辨率自动识别",
                          "若游戏以管理员权限运行，请同样以管理员权限启动 MaaPetit",
                          "核对「设置 → 任务设置 → 游戏键位与对话辅助」符合当前操作习惯",
                          "所选任务涉及的界面或地图功能（如星空街市、足迹手册）已在游戏内解锁"],

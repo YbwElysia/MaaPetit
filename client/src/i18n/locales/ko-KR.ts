@@ -2,6 +2,11 @@ export default {
   handbook: {
     advancedIslet: "고급",
     notVisited: "미방문",
+    fruitIndexPill: "과실 도감",
+    flowerColorPill: "꽃 색상",
+    recipeCollectionPill: "레시피",
+    creatureCollectionPill: "생물 수집",
+    isletVisitPill: "별섬 탐방",
     "candidateFormula": "후보 조합",
     "freeCooking": "자유 요리",
     "isletTierEstimate": "이 섬의 비율은 확인 중입니다. 차트는 일반적인 비율을 표시합니다.",
@@ -324,6 +329,37 @@ export default {
     "publishHint": "게임 내 정보를 확인한 뒤 게시하세요. 이 기기에서 본인 게시물을 관리할 수 있습니다.",
     "batchNames": "상품명 (각 1~15자, 최대 50개)",
     "batchHint": "줄바꿈 또는 쉼표로 구분하면 중복이 제거됩니다",
+    "catalog": {
+      "checking": "표준 상품명 목록과 대조하는 중…",
+      "mismatchTitle": "다음 상품명이 표준 목록과 일치하지 않습니다. 아래 후보를 클릭해 수정해 주세요:",
+      "clickToCorrect": "추천으로 변경:",
+      "noSuggestions": "유사한 표준 상품명을 찾지 못했습니다. 게임 내 정확한 이름을 확인해 주세요.",
+      "invalidSubmitHint": "상품명 {{count}}개가 표준 목록과 일치하지 않습니다. 위의 안내에 따라 수정한 뒤 게시해 주세요.",
+      "suggestionsLabel": "추천 상품명"
+    },
+    "ocr": {
+      "captureNow": "게임 화면에서 읽기",
+      "capturing": "인식 중…",
+      "hotkeyLabel": "단축키: {{hotkey}}",
+      "pressAnyKey": "새 단축키를 누르세요 (Esc 취소)",
+      "hotkeyOn": "단축키 켜짐",
+      "hotkeyOff": "단축키 꺼짐",
+      "hint": "게임 내 상점에서 「구매」 안내가 표시된 상품 앞에서 {{hotkey}}를 누르면 상품명이 줄바꿈되어 자동 추가됩니다.",
+      "captured": "상품을 읽었습니다: {{name}}",
+      "duplicate": "「{{name}}」은(는) 이미 목록에 있습니다",
+      "noItemFound": "게임 화면에서 상품명을 인식하지 못했습니다. 「구매」 안내가 보이는 상태에서 다시 시도해 주세요.",
+      "failed": "게임 화면을 캡처하지 못했습니다. 게임 창이 최소화되어 있지 않은지 확인해 주세요.",
+      "hotkeyUpdated": "읽기 단축키가 {{hotkey}}(으)로 설정되었습니다",
+      "hotkeyFailed": "전역 단축키 {{hotkey}} 등록에 실패했습니다(다른 앱과 충돌할 수 있음). 클릭하여 변경해 주세요.",
+      "errors": {
+        "maaUnavailable": "인식 엔진이 아직 초기화되지 않았습니다. 잠시 후 다시 시도해 주세요.",
+        "toolkitUnavailable": "창 탐색 라이브러리를 사용할 수 없습니다(MaaToolkit 런타임 누락).",
+        "windowNotFound": "실행 중인 게임 창을 찾을 수 없습니다.",
+        "captureFailed": "게임 화면을 캡처하지 못했습니다. 창이 최소화되어 있지 않은지 확인해 주세요.",
+        "resourceNotFound": "내장 OCR 모델 경로를 찾을 수 없습니다. 설치 파일을 확인해 주세요.",
+        "recognitionFailed": "OCR 인식에 실패했습니다. 다시 시도해 주세요."
+      }
+    },
     "friendRow": "친구 시세 · {{count}}번째 그룹",
     "removeRow": "행 삭제",
     "addFriend": "친구 시세 추가",
@@ -434,6 +470,7 @@ export default {
     workbenchSaveFailed: '수집 진행 상황을 저장하지 못했습니다. 앱을 닫으면 변경 사항이 사라질 수 있습니다.',
     confirm: '확인',
     cancel: '취소',
+    done: '완료',
     undo: '실행 취소',
     save: '저장',
     delete: '삭제',
@@ -476,9 +513,26 @@ export default {
     close: '닫기',
   },
 
+  // 메인 창 항상 위(Pin)
+  windowPin: {
+    title: '창 항상 위',
+    pinned: '항상 위 고정됨',
+    enable: '항상 위에 표시',
+    hint: '창 모드 / 테두리 없는 전체 화면에서는 게임 위에 표시됩니다. 독점 전체 화면은 시스템이 점유하므로 덮을 수 없습니다.',
+    clickThrough: '고정 중 마우스 통과',
+    clickThroughHint: '클릭이 그대로 아래 게임으로 전달됩니다(작물 배치, 호감도 터치도 가로막지 않음). 고정 중에만 적용됩니다.',
+    opacity: '불투명도',
+    altTitle: '고정하면 기본적으로 마우스가 통과됩니다',
+    altHintBefore: '',
+    altHintAfter: '를 누르고 있는 동안만 창을 조작할 수 있습니다(이동, 불투명도 조절, 고정 해제). 놓으면 즉시 마우스 통과로 돌아갑니다.',
+    noPersistHint: '고정 상태와 불투명도는 저장되지 않습니다.',
+    clickThroughRemembered: '마우스 통과 설정만 기억됩니다.',
+  },
+
   // 설정
   settings: {
     title: '설정',
+    autoSaveHint: '모든 변경 사항은 자동 저장됩니다',
     appearance: '외관',
     aiAssistant: 'AI 도우미',
     hotkeys: '단축키',
@@ -577,18 +631,15 @@ export default {
     helpImproveSoftware: '소프트웨어 개선에 참여',
     helpImproveSoftwareHint:
       '충돌, 작업 통계, 실패한 작업의 관련 로그와 오류 스크린샷을 Sentry로 전송하여 문제를 조사합니다. 로그와 스크린샷에는 게임 계정 정보가 포함될 수 있습니다. 언제든지 끌 수 있습니다.',
-    helpImproveDiagnostics: '오류 및 실행 진단',
+    helpImproveDiagnostics: '오류 및 충돌 진단',
     helpImproveDiagnosticsHint:
-      '충돌, 작업 통계 및 실패한 작업의 로그와 스크린샷(UID 마스킹 적용)을 Sentry로 전송하여 문제 해결에 도움을 줍니다.',
-    helpImproveRouteTelemetry: '경로 및 좌표 최적화',
-    helpImproveRouteTelemetryHint:
-      '경로 웨이포인트 도달 오차, 끼임 탈출 및 채집 상호작용 통계를 전송하여 막히기 쉬운 지점을 분석하고 좌표를 미세 조정합니다.',
-    helpImproveCoastalSamples: '해안·날씨 시각 샘플링',
+      '충돌 스택, 작업 추적 및 실패한 작업의 로그와 스크린샷(우측 하단 UID 마스킹 적용)을 전송하여 문제 해결에 활용합니다.',
+    helpImproveUsageTelemetry: '익명 기능 및 성능 통계',
+    helpImproveUsageTelemetryHint:
+      'UID나 파일 경로가 포함되지 않은 작업 성패, 낚시/벌목 효율 및 해상도/추론 백엔드 통계를 전송하여(기기당 하루 최대 24건) 버전 품질 개선에 활용합니다.',
+    helpImproveCoastalSamples: '시각 장면 샘플링',
     helpImproveCoastalSamplesHint:
-      '해안 순찰 낚시 중 우측 하단 UID를 마스킹한 스크린샷을 저빈도로 업로드하여(기기당 하루 최대 5장) 날씨·시간대·물고기 그림자 인식 개선에 활용합니다.',
-    helpImproveBlessingStats: '축복의 반짝임 통계',
-    helpImproveBlessingStatsHint:
-      '최대 레벨 색상 횟수와 블링 획득량을 익명으로 전송하여 무지개 확률 확인 및 추천 전략 최적화에 활용합니다(UID나 기기 정보 미포함).',
+      '낚시 및 백선 경로 작업 중 우측 하단 UID를 마스킹한 주요 프레임 스크린샷을 저빈도로 업로드하여(기기당 하루 최대 8장, 이상/어두운 장면 우선) 물고기 그림자 및 백선 인식 모델 개선에 활용합니다.',
     helpImproveSoftwareDisabledHint: '디버그 / 개발 버전에서는 익명 데이터 전송이 비활성화됩니다',
     maxLogsPerInstance: '인스턴스당 로그 최대 개수',
     maxLogsPerInstanceHint: '한도를 초과하면 가장 오래된 로그가 자동으로 삭제됩니다(권장 500~2000)',
@@ -606,7 +657,10 @@ export default {
     fishingOverlayHint: '게임 화면 위에 반투명 실시간 낚시 리포트를 표시합니다. 화면 캡처에서 제외되어 인식 및 자동 클릭에 영향을 주지 않습니다.',
     fishingOverlayShowMode: '표시 시점',
     fishingOverlayShowWhenFishing: '낚시 실행 중만 표시',
-    fishingOverlayShowAlways: '항상 표시 (미리보기)',
+    fishingOverlayShowAlways: '게임 실행 중 항상 표시',
+    fishingOverlayGameOnlyHint: '게임 창이 실행 중이고 최소화되지 않았을 때만 자동으로 표시됩니다. 게임 실행 전에는 데스크톱 미리보기로 스타일을 조정할 수 있습니다.',
+    fishingOverlayStartPreview: '데스크톱 미리보기',
+    fishingOverlayStopPreview: '미리보기 종료',
     fishingOverlayPosition: '오버레이 위치',
     fishingOverlayPosTopLeft: '좌측 상단',
     fishingOverlayPosTopCenter: '상단 중앙',
@@ -1021,7 +1075,7 @@ export default {
     collapse: '상단 패널 접기',
     scrollToLogs: '로그 보기',
     freeOpenSourceNotice:
-      '[무료 오픈소스 안내] MaaPetit은 100% 무료 오픈소스 도구이며 공식적으로 판매하지 않습니다. 유료로 구매하셨다면 즉시 환불을 신청하고 판매자를 신고하세요! 공식 저장소: https://github.com/architect9331/MaaPetit · 공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063',
+      '[무료 오픈소스 안내] MaaPetit은 100% 무료 오픈소스 도구이며 공식적으로 판매하지 않습니다. 유료로 구매하셨다면 즉시 환불을 신청하고 판매자를 신고하세요! 공식 저장소: https://github.com/architect9331/MaaPetit · 공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063 / 1140330401',
     // 로그 메시지
     messages: {
       // 연결 메시지
@@ -1095,7 +1149,7 @@ export default {
     freeNoticeTitle: '무료 오픈소스 및 되팔이 주의 안내',
     freeNoticeBody:
       'MaaPetit은 100% 무료 오픈소스 도구이며, 개발자는 어떤 플랫폼에서도 유료로 판매하거나 유료 인증키를 발급하지 않습니다. 비용을 지불하고 구매하셨다면 즉시 환불을 신청하고 판매자를 신고해 주세요!',
-    freeNoticeChannels: '공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063 · 공식 저장소:',
+    freeNoticeChannels: '공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063 / 1140330401 · 공식 저장소:',
     freeNoticeMirrorNote:
       '참고: MirrorChyan은 선택 사항인 제3자 고속 다운로드 미러일 뿐이며, 소프트웨어 본체는 완전히 무료입니다.',
   },
@@ -1243,6 +1297,7 @@ export default {
 
   // 설정 자동 복구 알림
   config: {
+    spotFishingRetired: '다음 흐름에서 고정 지점 낚시를 제거했습니다: {{names}}. 고정 지점 낚시가 선택되어 있고 실행 가능한 다른 일반 작업이 없는 경우 보조 동작과 일정을 비활성화했습니다. 확인 후 다시 활성화하세요.',
     recoveredFromBackup: '설정 파일이 손상되어 {{time}} 백업에서 자동으로 복원했습니다',
     recoveryFailed:
       '설정 파일이 손상되었고 사용할 수 있는 백업이 없어 기본 설정으로 초기화했습니다',
@@ -1864,7 +1919,7 @@ export default {
     freeNoticeBody:
       'MaaPetit은 100% 무료 오픈소스 도구이며, 개발자는 어떤 플랫폼에서도 유료로 판매하거나 유료 인증키를 발급하지 않습니다. 비용을 지불하고 구매하셨다면 즉시 환불을 신청하고 판매자를 신고해 주세요!',
     freeNoticeChannels:
-      '공식 저장소: https://github.com/architect9331/MaaPetit · 공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063',
+      '공식 저장소: https://github.com/architect9331/MaaPetit · 공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063 / 1140330401',
     freeNoticeMirrorNote:
       '참고: MirrorChyan은 선택 사항인 제3자 고속 다운로드 미러일 뿐이며, 소프트웨어 본체는 완전히 무료입니다.',
     disclaimerBody: 'MaaPetit은 비공식 오픈소스 도구로 게임 개발사와 무관합니다. 게임 파일을 수정하거나 메모리를 읽고 쓰지 않고 화면 캡처와 키보드·마우스 입력 시뮬레이션만으로 Petit Planet을 조작하지만, 서드파티 도구는 여전히 게임 약관에 위배될 수 있습니다. ',
@@ -1875,8 +1930,6 @@ export default {
     groupDailyDetail: '매일 06:00 초기화: 월정액, 이벤트 출석, 무료 룰렛 티켓, 농장 허수아비, 별빛 배송, 글렌의 시장, 은하 바자회, 작은 모퉁이, 우편함 및 루미의 발자취 보상',
     groupMarketTitle: '글렌의 시장 단독 시세 확인',
     groupMarketDetail: '매일 12:00 / 20:00 시세 갱신 후 단독 실행하여 목표 배율 이상일 때 자동 출하',
-    groupFishingTitle: '고정 지점 자동 낚시',
-    groupFishingDetail: '물가를 향해 낚싯대를 든 상태에서 자동 캐스팅, 입질 감지 및 릴 감기',
     preparePrompt: '시작하기 전에 다음 사항을 확인하세요:',
     prepareItem1: '게임 화면을 16:9 비율(1920×1080 또는 1280×720 창 모드/테두리 없는 창 권장)로 유지하고 HDR 및 필터 오버레이를 끄세요.',
     prepareItem2: '작업 설정에서 \'휴대폰 / 지도 / 가방 / 상호작용\' 단축키가 게임 내 설정과 일치하는지 확인하세요.',
@@ -1890,7 +1943,7 @@ export default {
     welcomeTitle: 'MaaPetit에 오신 것을 환영합니다',
     welcomeSubtitle: '데스크톱 자동화 및 재배 플래너. {{count}}단계만 마치면 바로 시작할 수 있습니다.',
     githubRepo: '공식 GitHub 저장소',
-    qqGroup: '공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063',
+    qqGroup: '공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063 / 1140330401',
     agreeContinue: '동의하고 계속',
     createQueueTitle: '첫 작업 대기열 만들기',
     recommended: '추천',
@@ -2094,7 +2147,6 @@ export default {
     foregroundOnlyShortHint: '백그라운드 모드에서는 UI 보상 수령 작업만 지원됩니다. \'자동 일시 정지\' 또는 \'게임으로 전환\'으로 변경하면 사용할 수 있습니다',
     foregroundOnlyDetailHint: '현재 \'백그라운드 실행\' 모드입니다. 이 작업은 포그라운드 키보드·마우스 및 시점 제어가 필요합니다. 설정에서 \'게임이 비활성화될 때\'를 \'자동 일시 정지\' 또는 \'게임으로 전환\'으로 변경하세요.',
     foregroundSkippedLog: '"{{taskName}}"은(는) 포그라운드 전용 작업이므로 백그라운드 모드에서 건너뛰었습니다',
-    fishingBusy: '낚시가 실행 중입니다. 먼저 낚시를 중지하세요.',
     wardrobeBusy: '옷장 스캔이 실행 중입니다. 먼저 옷장 스캔을 중지하세요.',
     untitledWindow: '(제목 없음)',
     helpTipLabel: '상세 설명',
@@ -2147,7 +2199,6 @@ export default {
       daily_routine: '일일 루틴 중단됨: 게임 창을 인식할 수 있는 상태인지 확인하세요(16:9 창/테두리 없는 창 모드, HDR 및 필터 끄기, 휴대폰 단축키 확인 권장).',
       crop_market_check: '글렌의 시장 작업 미완료: 글렌의 시장이 해금되었는지, 지도 및 상호작용 단축키가 게임과 일치하는지 확인하세요.',
       galactic_bazaar_daily: '은하 바자회 일일 작업 미완료: 지도에서 은하 바자회가 해금되어 있고 이동 가능한 상태인지 확인하세요.',
-      fishing_spot: '고정 지점 자동 낚시 중단됨: 물가를 향해 서서 낚싯대를 장착하고 가방에 빈 칸이 있는지 확인하세요.',
       beachcombing:
         '해안 순찰 자동 해루질 중단됨: 탁 트인 해변이나 얕은 물가에 서서 도구 휠에 해루질 집게가 있고 가방에 빈 칸이 있는지 확인하세요.',
     },
@@ -2339,6 +2390,13 @@ export default {
     formKing: '2×2 몽환 과일왕',
     formRadiant: '빛나는 과일왕 유도진',
     otherCropShort: '타작물',
+    cellGiant: '풍성',
+    cellAlien: '기이',
+    cellEmpty: '비움',
+    cellPending: '후보',
+    cellKingShort: '왕',
+    cellGiantShort: '풍',
+    cellAlienShort: '기',
     formGiantDesc: '주변 동일 작물 ≥3그루 시 거대화 가중치 +10(1그루당 +5). 단, 동일 작물 밀집 시 해충 위험이 올라가므로 매일 물을 주거나 윈궈/몐둬리를 배치하세요.',
     formAlienDesc: '체스판 혼합 재배: 인접한 다른 작물 1그루당 기이 가중치 +5, 다른 작물 ≥3그루 시 해충 위험 -20, 비료 1회 시비 시 기이 가중치 +10 추가.',
     formKingDesc: '재배 Lv.6 해금: 2×2 4칸 안에 같은 종류의 성숙한 \'풍작\' 1그루 + 성숙한 \'기이\' 1그루를 유지하면 나머지 칸의 같은 작물이 성숙 시 몽환 과일왕으로 합쳐질 수 있습니다.',
@@ -2487,6 +2545,7 @@ export default {
       settings: '설정',
       expandSidebar: '사이드바 펼치기',
       collapseSidebar: '사이드바 접기',
+      newInstance: '새 흐름',
       running: '실행 중',
     },
     status: {
@@ -2501,6 +2560,8 @@ export default {
       logsDrawer: '실행 로그',
       expandLogs: '로그 펼치기',
       collapseLogs: '로그 접기',
+      selectedRunInOrder: '{{selected}}/{{total}} 선택됨 · 순서대로 실행',
+      completedProgress: '완료 {{completed}}/{{total}}',
     },
     hotkey: {
       recording: '키를 누르세요...',

@@ -326,7 +326,7 @@ export type FishingOverlayShowMode = 'fishing' | 'always';
 export interface FishingOverlaySettings {
   /** 是否启用屏幕钓鱼数据悬浮窗（默认关闭） */
   enabled: boolean;
-  /** 显示时机：仅钓鱼挂机时显示 / 常驻显示 */
+  /** 显示时机：仅钓鱼挂机时显示 / 游戏运行时常驻 */
   showMode: FishingOverlayShowMode;
   /** 停靠位置预设或自由拖动自定义位置 */
   position: FishingOverlayPosition;
@@ -350,6 +350,34 @@ export const defaultFishingOverlaySettings: FishingOverlaySettings = {
   clickThroughLocked: false,
   opacity: 84,
 };
+
+/**
+ * 主窗口置顶（Pin）设置。
+ *
+ * 只有「置顶窗口点击穿透」会被持久化（`settings.windowPinClickThrough`）；
+ * 置顶本身与透明度属于「临时摆一下」的显示态，跨会话残留会让用户下次启动时
+ * 面对一个自己没印象的置顶/半透明窗口，因此只作为运行期状态使用。
+ */
+export interface WindowPinSettings {
+  /** 是否让主窗口常驻最前（浮在窗口化/无边框全屏的游戏之上） */
+  enabled: boolean;
+  /** 置顶态整窗不透明度百分比（40-100，100 表示不透明） */
+  opacity: number;
+  /** 置顶时整窗点击穿透（持久化偏好，默认开启）；按住 Alt 临时恢复交互 */
+  clickThrough: boolean;
+  /** 透明度是否被用户手动调过（仅本次会话有效，用于「首次自动套用 80%」） */
+  opacityCustomized: boolean;
+}
+
+export const defaultWindowPinSettings: WindowPinSettings = {
+  enabled: false,
+  opacity: 100,
+  clickThrough: true,
+  opacityCustomized: false,
+};
+
+/** 开启点击穿透后自动套用的默认不透明度（用户未手动调整过时使用） */
+export const DEFAULT_PIN_CLICK_THROUGH_OPACITY = 80;
 
 // 应用设置
 export interface AppSettings {
@@ -401,20 +429,20 @@ export interface AppSettings {
   autoStartRemovedInstanceName?: string; // 被删除的自动执行配置名称（用于提示用户）
   /** 前置动作轮询设备就绪后、连接前的额外延迟秒数（默认 5，仅通过编辑 mxu.json 修改） */
   preActionConnectDelaySec?: number;
-  /** 是否开启错误与运行诊断上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启错误与崩溃诊断上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
   helpImproveSoftware?: boolean;
-  /** 是否开启路线与坐标调优数据上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
-  helpImproveRouteTelemetry?: boolean;
+  /** 是否开启匿名功能与性能统计上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  helpImproveUsageTelemetry?: boolean;
   /** Windows HDR 画面兼容模式：自动识别 / 强制浮点采集 / 关闭（默认 auto） */
   hdrCaptureMode?: HdrCaptureMode;
   /** Windows HDR 色调映射亮度补偿百分比（50-150，默认 100） */
   hdrBrightness?: number;
   /** 钓鱼数据悬浮窗设置（屏幕半透明 HUD） */
   fishingOverlay?: FishingOverlaySettings;
-  /** 是否开启海岸与天气视觉采样上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 置顶窗口是否点击穿透（本功能唯一持久化的字段，默认开启） */
+  windowPinClickThrough?: boolean;
+  /** 是否开启视觉场景采样上报（钓鱼与白线路线，自动遮罩 UID），默认 true；调试 / 开发版本强制关闭 */
   helpImproveCoastalSamples?: boolean;
-  /** 是否开启祝福闪光匿名统计上报（帮助改进软件），默认 true */
-  helpImproveBlessingStats?: boolean;
   /** 独立调试信息悬浮窗配置（默认关闭） */
   debugOverlay?: DebugOverlaySettings;
 }
@@ -505,9 +533,8 @@ export const defaultConfig: MxuConfig = {
     windowSize: defaultWindowSize,
     mirrorChyan: defaultMirrorChyanSettings,
     helpImproveSoftware: true,
-    helpImproveRouteTelemetry: true,
+    helpImproveUsageTelemetry: true,
     helpImproveCoastalSamples: true,
-    helpImproveBlessingStats: true,
   },
 };
 

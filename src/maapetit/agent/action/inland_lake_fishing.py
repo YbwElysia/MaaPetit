@@ -17,8 +17,9 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
+from pathlib import Path
 from typing import Any, Literal, assert_never
 import time as wall_time
 
@@ -35,6 +36,7 @@ from maapetit.agent.claim_assist import (
 )
 from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.coastal_ai import get_fish_detector
+from maapetit.agent.coastal_samples import CoastalSampleCollector, submit_aim_samples
 from maapetit.agent.coastal_vision import (
     COAST_RED_LINE_ROI,
     AimResult,
@@ -91,6 +93,7 @@ from maapetit.agent.fishing_vision import (
     is_idle_hud,
     make_idle_hud_ready_fn,
     make_pre_eat_ready_fn,
+    radiant_screenshot_dir,
     recognize_catch_info,
     retract_cast_and_wait,
     retract_if_line_still_active,
@@ -236,8 +239,12 @@ class _SessionCounters:
     gold_catches: int = 0
     new_catches: int = 0
     aim_cancels: int = 0
+    cancel_reasons: Counter[str] = field(default_factory=Counter)
+    escaped: int = 0
+    misses: int = 0
     timeouts: int = 0
     stop_reason: str = ""
+    telemetry_stop_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -988,12 +995,17 @@ def _fish_confirmed_target(
     target_quality: str,
     verify_fish_before_release: bool,
     predictive_lead: bool,
+    direct_first_move: bool = False,
     bite_timeout: float,
     reel_timeout: float,
     auto_eat: bool,
     record_harvest: bool,
+    screenshot_dir: Path | None = None,
+    mask_screenshot_uid: bool = True,
     footprints_vision: CollectionAssistVision | None,
     footprints_state: HudFootprintsClaimState,
+    sampler: CoastalSampleCollector | None = None,
+    cast_strategy_key: str = "",
 ) -> _FishAttemptOutcome:
     """Run strict reticle aim -> cast -> bite wait -> reel -> settle for one confirmed inland fish."""
     exhausted_recoveries = 0
@@ -1039,6 +1051,7 @@ def _fish_confirmed_target(
             abort_check=lambda _frame, _ret: stop_ctrl.timed_stop(),
             verify_fish_before_release=verify_fish_before_release,
             predictive_lead=predictive_lead,
+            direct_first_move=direct_first_move,
             unhide_upward_on_miss=True,
         )
         if aim_res.status == "stopped" or runtime.stopped:
@@ -1050,6 +1063,16 @@ def _fish_confirmed_target(
         if aim_res.status == "cancelled":
             counters.aim_cancels += 1
             reason = aim_res.cancel_reason or "timeout"
+            counters.cancel_reasons[reason] += 1
+            if sampler is not None:
+                submit_aim_samples(
+                    sampler,
+                    aim_res,
+                    pre_aim_frame=cur_frame,
+                    target=cur_target,
+                    extra_meta={"cast_strategy": cast_strategy_key or None},
+                    miss_event="inland_reticle_miss",
+                )
             runtime.log(
                 f"鱼塘鱼影瞄准未锁定实线（{reason}），已跳过该位置并继续沿白线巡逻。",
                 detail=True,
@@ -1080,6 +1103,8 @@ def _fish_confirmed_target(
                 reel_timeout=reel_timeout,
                 record_harvest=record_harvest,
                 cast_idx=counters.casts + 1,
+                screenshot_dir=screenshot_dir,
+                mask_screenshot_uid=mask_screenshot_uid,
                 detect_reticle=(
                     (lambda img: detect_runtime_reticle(coastal_vision, runtime, img))
                     if coastal_vision.reticle_ready
@@ -1137,6 +1162,19 @@ def _fish_confirmed_target(
         if isinstance(loop_outcome, CastCaught):
             counters.catches += 1
             stop_ctrl.note_catch()
+            if sampler is not None:
+                submit_aim_samples(
+                    sampler,
+                    aim_res,
+                    pre_aim_frame=cur_frame,
+                    target=cur_target,
+                    bite_outcome="new_catch" if loop_outcome.is_new else "caught",
+                    catch_name=loop_outcome.name,
+                    catch_rarity=loop_outcome.rarity,
+                    catch_badge_bgr=loop_outcome.badge_bgr,
+                    extra_meta={"cast_strategy": cast_strategy_key or None},
+                    miss_event="inland_reticle_miss",
+                )
             if record_harvest and loop_outcome.name:
                 harvest_counts[loop_outcome.name] += 1
             if cur_target.is_gold:
@@ -1171,6 +1209,22 @@ def _fish_confirmed_target(
             return _FishAttemptOutcome("caught")
 
         counters.timeouts += 1
+        if isinstance(loop_outcome, CastEscaped):
+            counters.escaped += 1
+            bite_out_tag = "escaped"
+        else:
+            counters.misses += 1
+            bite_out_tag = "miss"
+        if sampler is not None:
+            submit_aim_samples(
+                sampler,
+                aim_res,
+                pre_aim_frame=cur_frame,
+                target=cur_target,
+                bite_outcome=bite_out_tag,
+                extra_meta={"cast_strategy": cast_strategy_key or None},
+                miss_event="inland_reticle_miss",
+            )
         if (
             not recast_used
             and not _timed_stop_pending()
@@ -1310,12 +1364,17 @@ def _run_confirmed_school_session(
     target_quality: str,
     verify_fish_before_release: bool,
     predictive_lead: bool,
+    direct_first_move: bool = False,
     bite_timeout: float,
     reel_timeout: float,
     auto_eat: bool,
     record_harvest: bool,
+    screenshot_dir: Path | None = None,
+    mask_screenshot_uid: bool = True,
     footprints_vision: CollectionAssistVision | None,
     footprints_state: HudFootprintsClaimState,
+    sampler: CoastalSampleCollector | None = None,
+    cast_strategy_key: str = "",
 ) -> tuple[Literal["continue", "stop", "stopped", "network_disconnected", "rod_equip_failed"], float]:
     """Approach shoreline air-wall, chain catches in the same pond, then step back onto the white line."""
     cur_target, cur_frame = initial_target, initial_frame
@@ -1369,12 +1428,17 @@ def _run_confirmed_school_session(
             target_quality=target_quality,
             verify_fish_before_release=verify_fish_before_release,
             predictive_lead=predictive_lead,
+            direct_first_move=direct_first_move,
             bite_timeout=bite_timeout,
             reel_timeout=reel_timeout,
             auto_eat=auto_eat,
             record_harvest=record_harvest,
+            screenshot_dir=screenshot_dir,
+            mask_screenshot_uid=mask_screenshot_uid,
             footprints_vision=footprints_vision,
             footprints_state=footprints_state,
+            sampler=sampler,
+            cast_strategy_key=cast_strategy_key,
         )
         if outcome.status == "stopped":
             return ("stopped", next_skip_until)
@@ -1535,11 +1599,18 @@ def run_inland_lake_fishing(
     reel_timeout = max(15.0, min(60.0, float(params.get("reel_timeout", 45.0))))
     auto_eat = bool(params.get("auto_eat", True))
     record_harvest = bool(params.get("record_harvest", True))
+    screenshot_dir: Path | None = None
+    mask_screenshot_uid = params.get("radiant_screenshot_mask_uid") is not False
+    if params.get("auto_radiant_screenshot") is True:
+        try:
+            screenshot_dir = radiant_screenshot_dir(params.get("radiant_screenshot_dir"))
+        except (ValueError, RuntimeError) as exc:
+            runtime.log(f"焕彩截图目录无效，本次不保存截图：{exc}")
     align_camera = bool(params.get("align_camera", True))
     enable_sprint = bool(params.get("enable_sprint", True))
     approach_shore = bool(params.get("approach_shore", True))
     target_quality = normalize_fish_target_quality(params.get("target_quality", "all"))
-    cast_strategy = resolve_coastal_cast_strategy(params.get("cast_strategy", "center_recheck"))
+    cast_strategy = resolve_coastal_cast_strategy(params.get("cast_strategy"))
     route_end_mode = _normalize_route_end_mode(params.get("route_end_mode", "turnaround"))
     max_grid_steps = max(0, int(params.get("max_grid_steps", 0)))
     footprints_vision = CollectionAssistVision() if bool(params.get("auto_claim_footprints", False)) else None
@@ -1568,6 +1639,7 @@ def run_inland_lake_fishing(
             record_harvest=record_harvest,
             meta={
                 "target_quality": target_quality,
+                "cast_strategy": cast_strategy.key,
                 "route_end_mode": route_end_mode,
                 "patrol_profile": "line_contour_2d",
             },
@@ -1577,6 +1649,8 @@ def run_inland_lake_fishing(
         else stats_tracker
     )
     stop_ctrl = FishingStopController(stop_policy)
+    sampler = CoastalSampleCollector(mode="inland_lake", controller=runtime.controller)
+    seg_backend = str(inland_seg.backend) if inland_seg is not None else "cv"
 
     def _summary(ending: str) -> str:
         reason_tag = "" if ending == "已停止" else format_stop_reason_tag(counters.stop_reason)
@@ -1593,6 +1667,7 @@ def run_inland_lake_fishing(
 
     try:
         if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
+            counters.telemetry_stop_reason = "rod_equip_failed"
             return InlandLakeFishingResult(False, 0, 0, 0, 0, "rod_equip_failed")
 
         if footprints_vision is not None and not runtime.stopped:
@@ -1613,7 +1688,14 @@ def run_inland_lake_fishing(
         if not ok:
             if start_reason == "empty_frame":
                 runtime.log("未获取到游戏画面，鱼塘自动钓鱼停止。")
-            return InlandLakeFishingResult(False, 0, 0, 0, 0, start_reason or "no_start_line")
+            counters.telemetry_stop_reason = start_reason or "no_start_line"
+            return InlandLakeFishingResult(False, 0, 0, 0, 0, counters.telemetry_stop_reason)
+
+        sampler.submit(
+            start_frame,
+            "inland_startup",
+            meta={"frame_kind": "startup", "seg_backend": seg_backend, "route_end_mode": route_end_mode},
+        )
 
         stop_ctrl.start()
         tracker.try_detect_account(runtime, frame=start_frame)
@@ -1626,7 +1708,8 @@ def run_inland_lake_fishing(
         sprint_zh = "直道自动奔跑" if enable_sprint else "全程步行"
         seg_zh = f"AI 语义分割({inland_seg.backend})" if inland_seg is not None else "纯白线视觉"
         runtime.log(
-            f"鱼塘自动钓鱼已启动（{stop_policy.startup_target_note()}，{quality_zh}，{end_mode_zh}，{sprint_zh}；"
+            f"鱼塘自动钓鱼已启动（{stop_policy.startup_target_note()}，抛竿策略：{cast_strategy.label_zh}，"
+            f"{quality_zh}，{end_mode_zh}，{sprint_zh}；"
             f"2D 连续沿线追踪 + {seg_zh}，{light_zh(light, sunrise_h, sunset_h)}）。"
         )
 
@@ -1738,18 +1821,24 @@ def run_inland_lake_fishing(
                             target_quality=target_quality,
                             verify_fish_before_release=cast_strategy.verify_fish_before_release,
                             predictive_lead=cast_strategy.predictive_lead,
+                            direct_first_move=cast_strategy.direct_first_move,
                             bite_timeout=bite_timeout,
                             reel_timeout=reel_timeout,
                             auto_eat=auto_eat,
                             record_harvest=record_harvest,
+                            screenshot_dir=screenshot_dir,
+                            mask_screenshot_uid=mask_screenshot_uid,
                             footprints_vision=footprints_vision,
                             footprints_state=footprints_state,
+                            sampler=sampler,
+                            cast_strategy_key=cast_strategy.key,
                         )
                         if new_skip_until > skip_fish_until:
                             skip_fish_until = new_skip_until
                         if school_status == "stop":
                             break
                         if school_status in ("stopped", "network_disconnected", "rod_equip_failed"):
+                            counters.telemetry_stop_reason = school_status
                             return InlandLakeFishingResult(
                                 False,
                                 counters.catches,
@@ -1794,12 +1883,20 @@ def run_inland_lake_fishing(
                 skip_fish_until = 0.0
             elif step_status == "corner_needs_camera":
                 counters.stop_reason = "需要自动转镜头"
+                counters.telemetry_stop_reason = "corner_needs_camera"
                 runtime.log("白线在此转弯或到达终点，但未开启自动转镜头，鱼塘自动钓鱼停止。")
                 return InlandLakeFishingResult(
                     False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "corner_needs_camera"
                 )
             elif step_status == "line_lost":
                 counters.stop_reason = "丢失白线"
+                counters.telemetry_stop_reason = "line_lost"
+                sampler.submit(
+                    frame,
+                    "inland_line_lost",
+                    meta={"frame_kind": "patrol", "grid_steps": patrol.grid_steps, "seg_backend": seg_backend},
+                    priority=True,
+                )
                 runtime.log(
                     f"看不到脚下的白线，鱼塘自动钓鱼停止（共钓获 {counters.catches} 条）。"
                     "请检查白线是否连续、有没有被物件挡住。"
@@ -1809,13 +1906,17 @@ def run_inland_lake_fishing(
                 )
             elif step_status == "route_end":
                 counters.stop_reason = "到达路线终点"
+                counters.telemetry_stop_reason = "route_end"
                 break
 
         if runtime.stopped:
             counters.stop_reason = "手动停止"
+            counters.telemetry_stop_reason = "stopped"
             return InlandLakeFishingResult(
                 False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "stopped"
             )
+        if not counters.telemetry_stop_reason:
+            counters.telemetry_stop_reason = "user_goal" if counters.stop_reason else "completed"
         return InlandLakeFishingResult(
             True,
             counters.catches,
@@ -1827,9 +1928,11 @@ def run_inland_lake_fishing(
     except NavigationError as exc:
         if runtime.stopped:
             counters.stop_reason = "手动停止"
+            counters.telemetry_stop_reason = "stopped"
             return InlandLakeFishingResult(
                 False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "stopped"
             )
+        counters.telemetry_stop_reason = "navigation_error"
         runtime.log(f"鱼塘自动钓鱼因操作异常安全停止：{exc}")
         return InlandLakeFishingResult(
             False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "navigation_error"
@@ -1851,6 +1954,30 @@ def run_inland_lake_fishing(
             eats=counters.eats,
             timeouts=counters.timeouts,
             fish=harvest_counts,
+        )
+        from maapetit.agent.telemetry import record_task_metrics
+
+        t_stop_reason = counters.telemetry_stop_reason or (
+            "stopped" if runtime.stopped else ("user_goal" if counters.stop_reason else "completed")
+        )
+        record_task_metrics(
+            mode="inland_lake",
+            casts=counters.casts,
+            catches=counters.catches,
+            gold_catches=counters.gold_catches,
+            eats=counters.eats,
+            grid_steps=patrol.grid_steps,
+            aim_cancels=counters.aim_cancels,
+            cancel_reasons=dict(counters.cancel_reasons),
+            escaped=counters.escaped,
+            misses=counters.misses,
+            timeouts=counters.timeouts,
+            target_quality=target_quality,
+            cast_strategy=cast_strategy.key,
+            route_end_mode=route_end_mode,
+            enable_sprint=enable_sprint,
+            seg_backend=seg_backend,
+            stop_reason=t_stop_reason,
         )
         if runtime.stopped:
             runtime.log(_summary("已停止"), after_stop=True)

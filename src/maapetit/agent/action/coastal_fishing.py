@@ -254,7 +254,7 @@ def _ahead_horizon_ocean_ratio(ocean_mask: Frame) -> float:
     return float(np.mean(ocean_mask[:y1, x0:x1] > 0))
 
 
-def _safe_is_sprinting(frame: Frame) -> bool:
+def _safe_is_sprinting(frame: Frame, *, horizontal_scale: float = 1.0) -> bool:
     """复用 `beacon_nav._is_sprinting`，补齐空帧/小图尺寸边界保护。"""
     if frame.ndim != 3 or frame.size == 0:
         return False
@@ -263,7 +263,7 @@ def _safe_is_sprinting(frame: Frame) -> bool:
     rx, ry, rw, rh = SPRINT_GLOW_ROI
     if frame.shape[0] < ry + rh or frame.shape[1] < rx + rw:
         return False
-    return bool(_is_sprinting(frame))
+    return bool(_is_sprinting(frame, horizontal_scale=horizontal_scale))
 
 
 _VALID_PATROL_PROFILES = ("contour_2d", "contour_2d_walk", "current", "no_sprint", "v0118", "v0117")
@@ -786,6 +786,9 @@ class _PatrolSprintSync:
     def __init__(self, runtime: Runtime, adapter: ForegroundInput) -> None:
         self._runtime = runtime
         self._adapter = adapter
+        self._scale_aware_is_sprinting = lambda frame: _safe_is_sprinting(
+            frame, horizontal_scale=getattr(self._runtime, "capture_horizontal_scale", 1.0)
+        )
         self.last_toggle_at: float = -999.0
         self.last_stop_at: float = -999.0
         # 记住“上一次命令后的目标状态”，不要每个 frame 都拿光晕重判。
@@ -813,6 +816,8 @@ class _PatrolSprintSync:
     ) -> bool:
         if cur_frame is self.last_toggled_frame:
             return False
+        if is_sprinting_fn is _safe_is_sprinting:
+            is_sprinting_fn = self._scale_aware_is_sprinting
         observed = bool(is_sprinting_fn(cur_frame))
         if self.commanded_sprinting is None:
             self.commanded_sprinting = observed
@@ -871,6 +876,8 @@ class _PatrolSprintSync:
         """重新抓取实时画面并按需刹车，避免复用绕行/钓鱼前的过期旧截图。"""
         if self._runtime.stopped:
             return False
+        if is_sprinting_fn is _safe_is_sprinting:
+            is_sprinting_fn = self._scale_aware_is_sprinting
         fresh = self._runtime.capture()
         return self.sync(fresh, cur_now, want=False, is_sprinting_fn=is_sprinting_fn, sleep_fn=sleep_fn)
 
@@ -3277,11 +3284,19 @@ class CoastalFishingAction(CustomAction):
 
     def run(self, context, argv):
         runtime = Runtime(context)
-        fishing_vision = FishingVision(fullscreen=runtime.display_profile == DisplayProfile.FULLSCREEN)
+        fishing_vision = FishingVision(
+            fullscreen=runtime.display_profile == DisplayProfile.FULLSCREEN,
+            horizontal_scale_fn=lambda: runtime.capture_horizontal_scale,
+        )
         coastal_vision = CoastalVision()
         adaptive_tracker = CoastalAdaptiveTracker()
-        detector = DialogueDetector(vertical_scale_fn=lambda: runtime.capture_vertical_scale)
-        food_vision = FoodVision()
+        detector = DialogueDetector(
+            vertical_scale_fn=lambda: runtime.capture_vertical_scale,
+            horizontal_scale_fn=lambda: runtime.capture_horizontal_scale,
+        )
+        food_vision = FoodVision(
+            horizontal_scale_fn=lambda: getattr(runtime, "capture_horizontal_scale", 1.0)
+        )
         sampler = CoastalSampleCollector(controller=runtime.controller)
         adapter = runtime._foreground_input()
 
@@ -3318,7 +3333,7 @@ class CoastalFishingAction(CustomAction):
             except (ValueError, RuntimeError) as exc:
                 runtime.log(f"焕彩截图目录无效，本次不保存截图：{exc}")
         footprints_vision = (
-            CollectionAssistVision()
+            CollectionAssistVision(horizontal_scale_fn=lambda: runtime.capture_horizontal_scale)
             if (not patrol_only and bool(params.get("auto_claim_footprints", False)))
             else None
         )
@@ -3410,6 +3425,8 @@ class CoastalFishingAction(CustomAction):
         pier_recovery_failed = False
         no_catch_stopped = False
         recovery_used_since_catch = False
+        auto_recoveries = 0
+        auto_recovery_ok = 0
         harvest_counts: Counter[str] = Counter()
         stats_tracker = (
             None
@@ -3663,6 +3680,7 @@ class CoastalFishingAction(CustomAction):
 
         def _recover_from_pier(*, trigger: str = "未能找到海岸") -> str | None:
             nonlocal recovery_used_since_catch, stop_reason, pier_recovery_failed, last_patrol_frame, adaptive_tracker
+            nonlocal auto_recoveries, auto_recovery_ok
             nonlocal last_fish_seen_at, last_no_fish_hint_at
             nonlocal pier_seen_ticks, pier_bypass_cooldown_until, last_turnaround_walk, last_inland_nudge_walk
             nonlocal turn_in_place_ticks, turn_in_place_yaw_accum, last_err_x, fish_confirm_streak, fish_miss_grace
@@ -3677,6 +3695,7 @@ class CoastalFishingAction(CustomAction):
                 runtime.log(f"{stop_reason}，停止海岸巡逻钓鱼。")
                 return None
             recovery_used_since_catch = True
+            auto_recoveries += 1
             _brake_live_sprint()
             _stop_walking()
             adapter.release()
@@ -3718,6 +3737,7 @@ class CoastalFishingAction(CustomAction):
                             stop_ctrl.restart_no_catch_timer()
                             runtime.log("已重新到岸，无鱼获计时已重置。若再次超时仍未钓获，将停止巡逻。")
                         runtime.log("码头脱离后已重新识别海岸，继续海岸巡逻钓鱼。")
+                        auto_recovery_ok += 1
                         return side
                     stop_reason = "码头脱离后环视和地图返岸均失败"
             pier_recovery_failed = True
@@ -3801,7 +3821,7 @@ class CoastalFishingAction(CustomAction):
                 sampler.submit(init_frame, "ocean_not_found", meta={"frame_kind": "startup"}, priority=True)
                 runtime.log(
                     "附近未检测到海岸，若当前位于城内或淡水钓点请先前往海边后再启动海岸巡逻"
-                    "（淡水河塘请改用「定点自动钓鱼」，星空街市请使用「星空街市绕桥自动钓鱼」）。"
+                    "（已铺白线的鱼塘请改用「鱼塘自动钓鱼」，星空街市请使用「星空街市绕桥自动钓鱼」）。"
                 )
                 return False
             ocean_side: str = detected_side
@@ -5749,7 +5769,10 @@ class CoastalFishingAction(CustomAction):
                                 fish_confirm_streak=fish_confirm_streak,
                                 turn_in_place=False,
                                 stall_ticks=stall_ticks,
-                                currently_sprinting=_safe_is_sprinting(frame),
+                                currently_sprinting=_safe_is_sprinting(
+                                    frame,
+                                    horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0),
+                                ),
                                 straight_patrol_ticks=straight_patrol_ticks,
                             )
                             and (not sprint_hold_active)
@@ -5778,7 +5801,10 @@ class CoastalFishingAction(CustomAction):
                             pier_seen_ticks=pier_seen_ticks,
                             turn_in_place=False,
                             stall_ticks=stall_ticks,
-                            currently_sprinting=_safe_is_sprinting(frame),
+                            currently_sprinting=_safe_is_sprinting(
+                                frame,
+                                horizontal_scale=getattr(self, "capture_horizontal_scale", 1.0),
+                            ),
                             straight_patrol_ticks=straight_patrol_ticks,
                         )
                 if always_sprint:
@@ -6078,6 +6104,27 @@ class CoastalFishingAction(CustomAction):
             if not patrol_only:
                 from maapetit.agent.telemetry import record_task_metrics
 
+                if runtime.stopped:
+                    t_stop_reason = "manual"
+                elif network_error_reason:
+                    t_stop_reason = "network_error"
+                elif overlay_blocked:
+                    t_stop_reason = "overlay_blocked"
+                elif no_catch_stopped:
+                    t_stop_reason = "no_catch_timeout"
+                elif pier_recovery_failed:
+                    t_stop_reason = "pier_recovery_failed"
+                elif "体力" in stop_reason or "生机" in stop_reason or "没有力气" in stop_reason:
+                    t_stop_reason = "stamina_exhausted"
+                elif "鱼竿" in stop_reason or "钓竿" in stop_reason:
+                    t_stop_reason = "rod_equip_failed"
+                elif "海岸" in stop_reason or "海域" in stop_reason:
+                    t_stop_reason = "ocean_not_found"
+                elif stop_reason:
+                    t_stop_reason = "user_goal"
+                else:
+                    t_stop_reason = "completed"
+
                 record_task_metrics(
                     mode="coastal",
                     casts=casts,
@@ -6088,11 +6135,15 @@ class CoastalFishingAction(CustomAction):
                     pier_bypasses=pier_bypasses,
                     target_quality=target_quality,
                     cast_strategy=cast_strategy.key,
+                    always_sprint=always_sprint,
+                    auto_recoveries=auto_recoveries,
+                    auto_recovery_ok=auto_recovery_ok,
                     walk_s=round(walk_clock.elapsed, 1),
                     aim_cancels=aim_cancels,
                     cancel_reasons=dict(cancel_reasons),
                     escaped=escaped,
                     misses=misses,
+                    stop_reason=t_stop_reason,
                 )
             adapter.release()
             if runtime.stopped and stats_tracker is not None and casts > 0:

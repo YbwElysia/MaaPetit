@@ -1736,9 +1736,23 @@ def _run_tree_chopping_route(
 ) -> TreeChoppingResult:
     """Road-vertical (`W` = forward) state machine with `A`/`D` side-spur chopping and corner camera sync."""
     preset = resolve_tile_preset(tile_preset)
-    f_vision = FoodVision() if food_vision is None else food_vision
-    p_detector = PickupDetector() if pickup_detector is None else pickup_detector
-    d_detector = DialogueDetector() if dialogue_detector is None else dialogue_detector
+    f_vision = (
+        FoodVision(
+            horizontal_scale_fn=lambda: getattr(runtime, "capture_horizontal_scale", 1.0)
+        )
+        if food_vision is None
+        else food_vision
+    )
+    scale_fn = lambda: getattr(runtime, "capture_horizontal_scale", 1.0)  # noqa: E731
+    p_detector = (
+        PickupDetector(horizontal_scale_fn=scale_fn) if pickup_detector is None else pickup_detector
+    )
+    d_detector = (
+        DialogueDetector(
+            horizontal_scale_fn=scale_fn,
+            vertical_scale_fn=lambda: getattr(runtime, "capture_vertical_scale", 1.0),
+        ) if dialogue_detector is None else dialogue_detector
+    )
     net_guard = NetworkReconnectGuard() if reconnect_guard is None else reconnect_guard
 
     trees_chopped = 0
@@ -2505,7 +2519,10 @@ class TreeChoppingAction(CustomAction):
 
         adapter = runtime._foreground_input()
         vision = TreeChoppingVision(profile=display_profile(context))
-        dialogue_detector = DialogueDetector(vertical_scale_fn=lambda: runtime.capture_vertical_scale)
+        dialogue_detector = DialogueDetector(
+            vertical_scale_fn=lambda: runtime.capture_vertical_scale,
+            horizontal_scale_fn=lambda: runtime.capture_horizontal_scale,
+        )
         reconnect_guard = NetworkReconnectGuard.from_context(
             getattr(runtime, "context", context),
             params=params,
@@ -2529,5 +2546,16 @@ class TreeChoppingAction(CustomAction):
             dialogue_detector=dialogue_detector,
             reconnect_guard=reconnect_guard,
             **line_kwargs,
+        )
+        from maapetit.agent.telemetry import record_task_metrics
+
+        record_task_metrics(
+            route_style=route_style,
+            trees_chopped=int(getattr(result, "trees_chopped", 0)),
+            grid_steps=int(getattr(result, "grid_steps", 0)),
+            eats=int(getattr(result, "food_eaten", 0)),
+            align_camera=align_camera,
+            max_trees=max_trees,
+            stop_reason=str(getattr(result, "stop_reason", "")),
         )
         return result.succeeded

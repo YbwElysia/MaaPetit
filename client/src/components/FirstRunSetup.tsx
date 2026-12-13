@@ -1,3 +1,4 @@
+import { buildInitialPresetSelection, getStarterPresets } from '@/utils/starterPresets';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -17,6 +18,7 @@ import { SelectDropdown } from '@/components/ui/SelectDropdown';
 import { GAME_ICONS } from '@/assets/gameIcons';
 import { getInterfaceLangKey } from '@/i18n';
 import { maaService } from '@/services/maaService';
+import { syncDisplayProfile } from '@/services/displayProfileService';
 import { buildDesktopWindowControllerConfig } from '@/utils/controller';
 import { isLinuxOS } from '@/utils/paths';
 import {
@@ -56,7 +58,6 @@ function writePersistedWizardIds(ids: string[]): void {
 }
 const EMPTY_WINDOWS: Win32Window[] = [];
 const EMPTY_PRESETS: PresetItem[] = [];
-const STARTER_PRESET_ORDER = ['DailyClaims', 'Fishing', 'CoastalFishing', 'Beachcombing', 'AutoCook'] as const;
 
 type WizardStep = 'notice' | 'presets' | 'connect';
 
@@ -73,15 +74,6 @@ function resolvePresetBundledIcon(preset: PresetItem): string {
   return GAME_ICONS.plan;
 }
 
-export function buildInitialPresetSelection(presets: readonly PresetItem[]): Record<string, boolean> {
-  const selection: Record<string, boolean> = {};
-  const recommendedName = presets.find((p) => p.name === 'DailyClaims')?.name ?? presets[0]?.name;
-  for (const preset of presets) {
-    selection[preset.name] = preset.name === recommendedName;
-  }
-  return selection;
-}
-
 export function FirstRunSetup() {
   const { t } = useTranslation();
   const newUser = useAppStore((state) => !state.onboardingCompleted);
@@ -95,15 +87,10 @@ export function FirstRunSetup() {
   const hdrBrightness = useAppStore((state) => state.hdrBrightness);
   const backendOS = useAppStore((state) => state.backendOS);
 
-  const presets = useMemo(() => {
-    const all = projectInterface?.preset ?? EMPTY_PRESETS;
-    if (all.length === 0) return EMPTY_PRESETS;
-    const byName = new Map(all.map((p) => [p.name, p]));
-    const starter = STARTER_PRESET_ORDER.map((name) => byName.get(name)).filter(
-      (p): p is PresetItem => Boolean(p),
-    );
-    return starter.length > 0 ? starter : all;
-  }, [projectInterface]);
+  const presets = useMemo(
+    () => getStarterPresets(projectInterface?.preset ?? EMPTY_PRESETS),
+    [projectInterface],
+  );
   const langKey = getInterfaceLangKey(language);
 
   const steps: WizardStep[] = useMemo(() => {
@@ -315,6 +302,7 @@ export function FirstRunSetup() {
       state.registerCtrlIdName(instance.id, ctrlId, deviceName, 'window');
       const result = await waitForCtrlResult(ctrlId);
       if (result === 'succeeded') {
+        await syncDisplayProfile(instance.id);
         state.setInstanceSavedDevice(instance.id, {
           ...instance.savedDevice,
           windowName: selectedWindow.window_name,
@@ -487,7 +475,7 @@ export function FirstRunSetup() {
                     <span className="text-text-secondary font-medium tabular-nums">
                       {t(
                         'firstRun.qqGroup',
-                        '官方 QQ 群：1131051992 / 1139251633 / 1129074063',
+                        '官方 QQ 群：1131051992 / 1139251633 / 1129074063 / 1140330401',
                       )}
                     </span>
                   </div>
