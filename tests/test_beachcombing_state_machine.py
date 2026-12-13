@@ -79,16 +79,20 @@ def blank():
     return np.full((720, 1280, 3), (110, 90, 75), dtype=np.uint8)
 
 
-@pytest.fixture
-def yellow(blank):
-    template = RESOURCE / "image" / "exploration" / "tongs_catch_icon.png"
+def _with_tool_icon(blank, filename="tongs_catch_icon.png", *, x=620, y=280):
+    template = RESOURCE / "image" / "exploration" / filename
     rgba = cv2.imdecode(np.fromfile(str(template), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     h, w = rgba.shape[:2]
     frame = blank.copy()
-    region = frame[280:280 + h, 620:620 + w]
+    region = frame[y:y + h, x:x + w]
     alpha = rgba[:, :, 3:4] / 255
     region[:] = rgba[:, :, :3] * alpha + region * (1 - alpha)
     return frame
+
+
+@pytest.fixture
+def yellow(blank):
+    return _with_tool_icon(blank)
 
 
 @pytest.fixture
@@ -128,44 +132,241 @@ def run(monkeypatch, blank, camera):
     return session
 
 
-def test_raised_claws_brake_keep_primary_and_require_new_yellow_frame(run, blank, yellow):
-    adapter = run.adapter
+def assert_single_release(run):
+    assert [event for event in run.adapter.events if event[1] == 0] == [("down", 0), ("up", 0)]
+    assert run.releases == 1 and run.taps == 0
+    assert not run.adapter.held and not run.adapter.buttons
+    assert not any(code == run.adapter.bindings.get("slow_walk").code for _, code in run.adapter.events)
+    run.rt.press_key.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", [5, 6, 7, 8, 9])
+def test_first_lobster_sighting_brakes_and_holds_before_status_or_prompt(run, blank, kind):
     run._walk("forward", "left")
-    run._set("primary_action", True)
-    captured = []
+    run.detector.detect.return_value = [target(kind, x=631, y=205)]
+    run._prompt = Mock(side_effect=AssertionError("prompt scan preceded brake"))
+
+    def check_brake(frame):
+        assert not run.adapter.held and run.adapter.buttons == {0}
+        assert run.adapter.events[-3:] == [("up", ord("W")), ("up", ord("A")), ("down", 0)]
+        raise TaskStopped("checked")
+
+    run._status = check_brake
+    run._ensure_tongs = Mock(return_value=True)
+    run._level = Mock()
+    with pytest.raises(TaskStopped, match="checked"):
+        run.run()
+    assert not run.adapter.held and not run.adapter.buttons
+    run.rt.press_key.assert_not_called()
+
+
+def test_first_clawed_sighting_interrupts_crab_crop_and_holds_before_prompt(run, blank, yellow):
+    crab = target(1, y=180)
+    clawed = target(7, x=633, y=210)
+    run.crop_detector = Mock(ready=True)
+    run.crop_detector.detect_crop.return_value = [clawed]
+    run.detector.detect.return_value = [crab, clawed]
+
+    def check_hold(frame, *, fast):
+        assert not fast and not run.adapter.held and run._held("primary_action")
+        return frame is yellow
+
+    run._prompt = check_hold
+    run.rt.capture.side_effect = [blank, yellow]
+    assert run._approach(crab, blank, prompt=False) is yellow
+    assert run.detector.detect.call_count == 1
+    # Same-frame validation before preemption, then the normal tracking crop.
+    assert run.crop_detector.detect_crop.call_count == 2
+    assert run._last_approach_target.class_id == 7
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("local", [[], [target(1, 505, 176)], [target(7, 595, 176)]])
+def test_unverified_distant_side_lobster_cannot_hijack_a_crab(run, blank, local):
+    crab = target(1, 789, 176)
+    candidate = target(7, 505, 176)
+    run.crop_detector = Mock(ready=True)
+    run.crop_detector.detect_crop.return_value = local
+    run.detector.detect.return_value = [crab, candidate]
+    assert run._detect(blank) == [crab]
+    run.rt.capture.side_effect = [blank, blank, TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._pursue(crab, blank)
+    assert run._last_approach_target == crab
+    assert ("down", 0) not in run.adapter.events
+
+
+def test_scattered_side_hits_across_a_sweep_do_not_establish_a_permanent_lock(run, blank):
+    candidate = target(7, 505, 176)
+    run.detector.detect.side_effect = [[]] * 9 + [[candidate]] * 2 + [[]] * 28 + [TaskStopped("stuck")]
+    assert run._approach(candidate, blank) is None
+    assert run.missed == 37
+    assert not any("已多帧确认" in args.args[0] for args in run.rt.log.call_args_list)
+
+
+def test_distant_side_lobster_requires_sustained_evidence_then_can_search(run, blank, yellow):
+    candidate = target(7, 546, 176)
+    run.detector.detect.side_effect = [[candidate]] * 10 + [[]] * 33 + [[target(8, 546, 216)]] * 2
+    run.rt.capture.side_effect = [blank] * 43 + [yellow] * 2
+    sleep = run.rt.sleep.side_effect
+    run.rt.sleep.side_effect = lambda seconds: sleep(max(seconds, 0.06))
+    confirmed = []
+
+    def log(message, **kwargs):
+        if "已多帧确认" in message:
+            confirmed.append(run.rt.capture.call_count)
+
+    run.rt.log.side_effect = log
+    assert run._approach(candidate, blank) is yellow
+    assert len(confirmed) == 1 and 6 <= confirmed[0] <= 10
+    assert ("down", ord("D")) in run.adapter.events
+    assert_single_release(run)
+
+
+def test_crop_loss_brakes_before_full_detector_and_keeps_tongs_down(run, blank, yellow):
+    run.crop_detector = Mock(ready=True)
+    run.crop_detector.detect_crop.side_effect = [[target(7)], [], [target(8)]]
+
+    def check_brake(frame, **kwargs):
+        assert not run.adapter.held and run._held("primary_action")
+        assert ("down", ord("W")) in run.adapter.events
+        return [target(9)]
+
+    run.detector.detect.side_effect = check_brake
+    run.rt.capture.side_effect = [blank, blank, yellow]
+    assert run._approach(target(7), blank) is yellow
+    assert_single_release(run)
+
+
+def test_clawed_lobster_waits_for_lowered_claws_then_walks_and_releases_on_prompt(run, blank, yellow, camera):
+    run.rt.capture.side_effect = [blank, blank, blank, yellow]
+    run.detector.detect.side_effect = [
+        [target(9, x=720, y=320)],
+        [target(8, x=680, y=360)],
+        [target(8, x=668, y=376)],
+        [target(7, x=650, y=390)],
+    ]
+    assert run._approach(target(9, x=760, y=300), blank) is yellow
+    assert_single_release(run)
+    assert ("down", ord("W")) in run.adapter.events
+    assert any(c.args[2] > 0 for c in camera.call_args_list)
+
+
+def test_lost_clawed_lobster_cleans_up_hold_without_counting_a_clamp(run, blank):
+    run.rt.capture.return_value = blank
+    run.detector.detect.return_value = []
+    run._confirm = Mock()
+    run._pursue(target(9, x=1245, y=386), blank)
+    assert run.adapter.events == [("down", 0), ("cleanup", 0)]
+    assert not run.adapter.buttons and run.releases == 0
+    run.rt.press_key.assert_not_called()
+    run._confirm.assert_not_called()
+
+
+@pytest.mark.parametrize("kind,x,y,sign", [(1, 600, 170, -1), (2, 960, 400, 1), (9, 800, 360, 1)])
+def test_every_capture_5_to_12_gets_a_new_angle_and_no_blind_tap(run, blank, yellow, camera, kind, x, y, sign):
+    views = []
 
     def capture():
-        captured.append((set(adapter.held), set(adapter.buttons)))
-        return [yellow, blank, yellow][len(captured) - 1]
+        views.append(sum(c.args[1] for c in camera.call_args_list))
+        if len(views) >= 5:
+            if kind in (1, 2):
+                assert run._held("forward")
+            else:
+                assert not run.adapter.held
+            return yellow  # A prompt without the tracked animal must not trigger a tap during the sweep.
+        return blank
 
     run.rt.capture.side_effect = capture
-    run.detector.detect.side_effect = [[target(9)], [target(8)], [target(7)]]
-    assert run._approach(target(9), yellow) is yellow
-    assert captured == [(set(), {0})] * 3
-    assert adapter.events.count(("down", 0)) == 1
-    assert adapter.events.count(("up", 0)) == 1
-    assert adapter.events[-1] == ("up", 0)
-    assert not adapter.buttons and not adapter.held
+    assert run._approach(target(kind, x=x, y=y), blank, prompt=False) is None
+    assert len(views) == (28 if kind == 9 else 12)
+    assert all(a != b for a, b in zip(views[3:11], views[4:12]))
+    assert (views[4] - views[3]) * sign > 0
+    assert (views[9] - views[0]) * sign < 0
+    assert views[11] == views[0]
     run.rt.press_key.assert_not_called()
 
 
-def test_front_sneaks_through_detection_gap_and_never_taps_on_release(run, blank, yellow):
-    run.adapter.bindings = GameKeys(values={"primary_action": "MouseRight"})
-    run.rt.capture.side_effect = [blank, blank, yellow, yellow]
-    run.detector.detect.side_effect = [[target(8)], [target(0)], [target(9)], [target(7)]]
-    assert run._approach(target(8), blank) is yellow
-    assert run.adapter.events == [("down", 1), ("down", ord("W")), ("up", ord("W")), ("up", 1)]
+@pytest.mark.parametrize("kind", [0, 1, 2])
+def test_fleeing_seafood_runs_from_first_frame_through_loss_and_return_to_patrol(run, blank, yellow, kind, monkeypatch):
+    monkeypatch.setattr(beach, "_safe_is_sprinting", lambda *a, **kw: False)
+    run.detector.detect.return_value = []
+
+    def capture():
+        assert run._held("forward")
+        assert run.adapter.events.count(("down", 160)) == 1
+        return yellow if run.rt.capture.call_count >= 3 else blank
+
+    run.rt.capture.side_effect = capture
+    run._pursue(target(kind, x=630, y=280), blank, prompt=False, resume_patrol=True)
+    assert run.missed == 12 and run._held("forward")
+    assert not any(event in ("up", "cleanup") and key == ord("W") for event, key in run.adapter.events)
     run.rt.press_key.assert_not_called()
 
 
-def test_langoustine_front_stops_until_side_pose(run, yellow):
+@pytest.mark.parametrize("obstacle", ["deep", "pier"])
+def test_running_search_does_not_keep_going_into_a_blocked_lane(run, blank, obstacle):
+    seg = _sand_left_seg().mask.copy()
+    if obstacle == "deep":
+        seg[80:160] = SEG_DEEP_OCEAN
+    else:
+        run.pier_segmenter = Mock(ready=True)
+        run.pier_segmenter.segment.return_value = SimpleNamespace(
+            ocean_mask=None, pier_mask=np.full((720, 1280), 255, dtype=np.uint8),
+        )
+    run.segmenter.segment.side_effect = [_sand_left_seg()] + [SimpleNamespace(mask=seg)] * 15
+    run._pursue(target(1, y=220), blank, prompt=False, resume_patrol=True)
+    assert run.missed < 12 and not run.adapter.held and not run.adapter.buttons
+
+
+@pytest.mark.parametrize("found_on", [5, 8, 12])
+def test_view_search_stops_on_relock(run, blank, yellow, camera, found_on):
+    shell = target(3, x=620, y=380)
+    run.detector.detect.side_effect = [[]] * (found_on - 1) + [[shell]]
+    run.rt.capture.side_effect = [blank] * (found_on - 1) + [yellow]
+    assert run._approach(shell, blank, prompt=False) is yellow
+    assert run.matched == 1 and run.missed == found_on - 1
+    assert run.rt.capture.call_count == found_on
+    run.rt.press_key.assert_called_once_with("primary_action", post_delay=0)
+
+
+@pytest.mark.parametrize("safe,warning", [(5, 6), (7, 9), (8, 9)])
+def test_lobsters_hold_tongs_and_stop_even_for_a_distant_warning(run, blank, yellow, monkeypatch, safe, warning):
+    run._walk("forward", "right")
+    monkeypatch.setattr(beach, "_safe_is_sprinting", lambda frame, **kw: frame is blank)
+    moving = {ord("W")}
+    keys = []
+
+    def capture():
+        assert run._held("primary_action")
+        keys.append(set(run.adapter.held))
+        return yellow if len(keys) in (2, 3, 6) else blank
+
+    run.rt.capture.side_effect = capture
+    run.detector.detect.side_effect = [
+        [target(safe, y=130)],
+        [target(warning, y=135)], [target(warning, y=140)],
+        [target(safe, y=155)], [target(safe, y=190)], [target(safe, y=225)],
+    ]
+    assert run._approach(target(safe, y=130), blank) is yellow
+    assert keys == [set(), moving, set(), set(), set(), moving]
+    assert run.adapter.events[2:8] == [
+        ("up", ord("W")), ("up", ord("D")),
+        ("down", beach.VK_LSHIFT), ("up", beach.VK_LSHIFT),
+        ("down", 0), ("down", ord("W")),
+    ]
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("warning,safe", [(6, 5), (9, 8)])
+def test_lobster_warning_stops_until_safe_pose_even_with_yellow_button(run, yellow, warning, safe):
     run._walk("forward", "right")
     run.rt.capture.return_value = yellow
-    run.detector.detect.side_effect = [[target(6)], [target(5)]]
-    assert run._approach(target(6), yellow) is yellow
+    run.detector.detect.side_effect = [[target(warning)], [target(safe)]]
+    assert run._approach(target(warning), yellow) is yellow
     assert run.rt.capture.call_count == 2
-    assert run.adapter.events[-2:] == [("up", ord("W")), ("up", ord("D"))]
-    run.rt.press_key.assert_called_once_with("primary_action", post_delay=0)
+    assert run.adapter.events[2:4] == [("up", ord("W")), ("up", ord("D"))]
+    assert_single_release(run)
 
 
 @pytest.mark.parametrize("kind", range(5))
@@ -176,34 +377,56 @@ def test_direct_prompt_uses_one_click_and_unconfirmed_reward_does_not_count(run,
     assert run.catches == 0 and beach.task_time.monotonic() >= beach._CONFIRM_TIMEOUT
 
 
-@pytest.mark.parametrize("kind", [0, 5])
+@pytest.mark.parametrize("kind", [0, 5, 7])
 def test_close_box_without_button_cannot_trigger_a_click(run, blank, kind):
     run._confirm = Mock()
     run._pursue(target(kind, y=460), blank)
     run.rt.press_key.assert_not_called()
     run._confirm.assert_not_called()
-    assert run.missed == beach._MAX_MISSES
+    expected_misses = 28 if kind in (5, 7) else beach._MAX_MISSES
+    assert run.missed == expected_misses
 
 
-@pytest.mark.parametrize("kind", [6, 9])
-def test_blocking_pose_timeout_only_releases_for_cleanup(run, yellow, kind):
-    run.rt.capture.return_value = yellow
-    run.detector.detect.return_value = [target(kind)]
+@pytest.mark.parametrize("warning", [6, 9])
+def test_lobster_warning_never_releases_until_user_stops(run, yellow, warning):
+    run.rt.capture.side_effect = [yellow, yellow, TaskStopped("stop")]
+    run.detector.detect.return_value = [target(warning)]
     run._confirm = Mock()
-    run._pursue(target(kind), yellow)
-    assert run.adapter.events == ([("down", 0), ("cleanup", 0)] if kind == 9 else [])
-    assert run.catches == 0 and run.cooldown > beach.task_time.monotonic()
+    with pytest.raises(TaskStopped, match="stop"):
+        run._pursue(target(warning), yellow)
+    assert run.adapter.events == [("down", 0), ("cleanup", 0)]
+    assert run.catches == 0 and not run.adapter.buttons
     run._confirm.assert_not_called()
     run.rt.press_key.assert_not_called()
 
 
-def test_raised_pose_survives_yellow_during_detection_loss_until_clear_pose(run, yellow):
+@pytest.mark.parametrize("warning,safe", [(6, 5), (9, 7)])
+def test_patrol_holds_through_long_warning_before_moving(run, yellow, warning, safe):
+    run._walk("forward")
+    def status(frame):
+        assert not run.adapter.held and run._held("primary_action")
+    run._status = status
+    sleep = run.rt.sleep.side_effect
+    run.rt.sleep.side_effect = lambda seconds: sleep(2.0)
+    run._confirm = Mock(return_value="收获")
     run.rt.capture.return_value = yellow
-    run.detector.detect.side_effect = [[], [], [target(9)], [], [target(7)]]
-    assert run._approach(target(9), yellow) is yellow
-    assert run.rt.capture.call_count == 5
-    assert run.adapter.events == [("down", 0), ("up", 0)]
-    run.rt.press_key.assert_not_called()
+    run.detector.detect.side_effect = [[target(warning)]] * 5 + [[target(safe)]]
+    run._patrol()
+    assert run.detector.detect.call_count == 6
+    assert beach.task_time.monotonic() > 6.0 and run.catches == 1
+    assert_single_release(run)
+
+
+def test_distant_top_bar_lobster_rejected_and_cannot_steal_prompt(run, blank, yellow):
+    # Top-bar/horizon false lobster at y=24 must be rejected by _filter_detections and never clamp on a prompt.
+    from maapetit.agent.beachcombing.species import ChaseContext, get_species_strategy
+
+    sky_lobster = target(7, x=626, y=24)
+    assert run._filter_detections([sky_lobster], blank) == []
+    dec = get_species_strategy(7).decide(
+        ChaseContext(sky_lobster, True, True, False, 0, False, 520.0, False, None, clamp_ready=True)
+    )
+    assert dec.action == "approach"
 
 
 def test_recovery_lifts_pitch_only_and_never_unwinds_horizontal_yaw(run, blank, camera):
@@ -297,6 +520,9 @@ def test_options_parse_patrol_direction_and_ignore_fish_and_spiny_lobster(run, b
 
 def test_patrol_locks_sand_edge_direction_and_sprints_continuously(run, blank, camera):
     # FSM sprint hysteresis waits >= 0.25s of steady forward cruise before toggling LShift (no jitter on tick 1!).
+    dry = _sand_left_seg().mask.copy()
+    dry[36:, :178] = SEG_BEACH_SAND
+    run.segmenter.segment.return_value = SimpleNamespace(mask=dry)
     run.rt.capture.side_effect = [*([blank] * 36), TaskStopped("end")]
     with pytest.raises(TaskStopped, match="end"):
         run._patrol()
@@ -338,25 +564,42 @@ def test_species_strategy_registry_and_mid_chase_priority_preemption(run, blank,
     assert get_species_strategy(5).name == "langoustine"
     assert get_species_strategy(9).name == "clawed_lobster"
     assert get_species_strategy(1).name == "small_seafood"
-    assert get_species_strategy(5).priority_tier < get_species_strategy(7).priority_tier < get_species_strategy(1).priority_tier
+    assert get_species_strategy(7).priority_tier < get_species_strategy(5).priority_tier < get_species_strategy(1).priority_tier
 
-    # While chasing a far crab (1), a higher-priority langoustine (5) appears -> preempts immediately!
+    # Switch to the langoustine and hold the tongs before moving on the next frame.
     crab = target(1, x=640, y=180)
     lang = target(5, x=720, y=240)
     run.detector.detect.side_effect = [[crab, lang], [lang]]
     run.rt.capture.side_effect = [blank, yellow]
     assert run._approach(crab, blank, prompt=False) is yellow
-    assert run.taps == 1 and run.releases == 0
+    assert_single_release(run)
 
 
-def test_patrol_scans_in_place_when_all_blocked_then_starts_walking(run, blank, camera):
+def test_raised_clawed_lobster_preempts_langoustine_on_first_sighting_without_releasing(run, blank, yellow):
+    lang = target(5, y=140)
+    clawed = target(9, x=770, y=245)
+    states = []
+
+    def capture():
+        states.append((run._last_approach_target.class_id, set(run.adapter.held)))
+        return blank if len(states) == 1 else yellow
+
+    run.rt.capture.side_effect = capture
+    run.detector.detect.side_effect = [[lang, clawed], [lang, clawed], [target(7, x=765, y=255)]]
+    assert run._approach(lang, blank) is yellow
+    assert states == [(5, set()), (9, set()), (9, set())]
+    assert run._last_approach_target.class_id == 7
+    assert_single_release(run)
+
+
+def test_patrol_holds_heading_through_short_dropout_then_moves_onto_sand(run, blank, camera):
     blocked = BeachSegResult(mask=np.full((192, 320), SEG_OTHER, dtype=np.uint8), sand_px=0, shoal_px=0, deep_px=0)
     run.segmenter.segment.side_effect = [blocked, blocked, _sand_left_seg()]
     run.rt.capture.side_effect = [blank, blank, blank, TaskStopped("end")]
     with pytest.raises(TaskStopped, match="end"):
         run._patrol()
-    assert [c.args[1] for c in camera.call_args_list[:2]] == [-256, -256]
-    assert run.patrol_dir == "ccw" and run._held("forward")
+    camera.assert_not_called()
+    assert run.patrol_dir == "ccw" and run._held("forward") and run._held("left")
 
 
 def test_progress_requires_real_forward_dy_not_turning(monkeypatch, blank):
@@ -405,7 +648,7 @@ def test_initial_look_turns_seaward_and_yaw_scale_never_drifts_on_moving_crab(ru
     run.detector.detect.side_effect = [[t1]]
     run.rt.capture.side_effect = [yellow]
     assert run._approach(t0, blank, prompt=False) is yellow
-    assert run._yaw_scale == beach.map_return.YAW_PX_PER_DEG
+    assert run._yaw_scale == 8.0
     # Chase yaw steps are decisive for far-side targets yet bounded (<= 45 deg * 8 = 360px).
     chase_yaws = [abs(c.args[1]) for c in camera.call_args_list[2:]]
     assert chase_yaws and max(chase_yaws) >= 120 and all(y <= 360 for y in chase_yaws)
@@ -449,18 +692,422 @@ def test_catch_releases_held_lmb_when_class9_flickers_to_langoustine(run, blank,
     assert run.releases == 1 and run.taps == 0
 
 
-def test_held_sneak_lobster_never_abandoned_to_distant_crab_on_brief_occlusion(run, blank, yellow):
-    # Regression (Round 17 f=472->475): while holding MouseLeft on a raised clawed lobster (9),
-    # 3 frames of occlusion with a distant crab (1) on screen must NOT switch to the crab;
-    # when the yellow prompt appears on frame 5, releasing LMB catches the lobster cleanly!
-    distant_crab = target(1, x=450, y=60)
-    run.rt.capture.side_effect = [blank, blank, blank, blank, yellow]
+def test_clawed_lobster_never_abandoned_to_distant_crab_on_brief_occlusion(run, blank, yellow):
+    # While approaching a clawed lobster (9/7), brief occlusion with a distant crab (1) on screen must NOT
+    # switch to the lower-priority crab. Only release the tongs after seeing the lobster again.
+    distant_crab = target(1, x=450, y=120)
+    run.rt.capture.side_effect = [blank, blank, blank, blank, yellow, yellow]
     run.detector.detect.side_effect = [
         [distant_crab], [distant_crab], [distant_crab], [distant_crab], [target(7, x=524, y=321)],
+        [target(7, x=524, y=321)],
     ]
     assert run._approach(target(9, x=524, y=321), blank) is yellow
-    assert run.releases == 1 and run.taps == 0
+    assert_single_release(run)
     assert not run._held("primary_action")
+
+
+@pytest.mark.parametrize("mode", ["all", "lobster"])
+def test_clawed_lobster_warning_misread_as_langoustine_keeps_lock_and_freezes(run, blank, yellow, camera, mode):
+    run.options = beach._Options(target_mode=mode)
+    states = []
+
+    def capture():
+        states.append((run._last_approach_target.class_id, set(run.adapter.held), camera.call_count))
+        return blank if len(states) == 1 else yellow
+
+    run.rt.capture.side_effect = capture
+    run.detector.detect.side_effect = [
+        [target(9, x=625, y=252)],
+        *([[target(6, x=621, y=252)]] * 14),
+        [target(9, x=620, y=255)],
+        [target(8, x=621, y=256)],
+    ]
+    assert run._approach(target(7, x=630, y=250), blank) is yellow
+    assert len(states) == 17 and run.missed == 0
+    assert all(kind == 9 and not held for kind, held, _ in states[1:])
+    assert all(c.args[1] == 0 and 0 < c.args[2] <= beach._SNEAK_PITCH_STEP for c in camera.call_args_list)
+    assert sum(c.args[2] for c in camera.call_args_list) <= 540
+    assert run._last_approach_target.class_id == 8
+    assert_single_release(run)
+
+
+def test_overlapping_langoustine_warning_vetoes_clawed_lobster_motion_only_at_same_location(run, blank, yellow):
+    clawed = target(7)
+    conflict = target(6, x=645)
+    assert run._filter_detections([clawed, target(6, x=720)], blank)[0] == clawed
+    chosen = beach.select_priority_target(run._filter_detections([clawed, conflict], blank))
+    assert chosen.class_id == 7 and chosen.warning_class_id == 6
+    run.rt.capture.return_value = yellow
+    run.detector.detect.return_value = [clawed]
+    assert run._approach(chosen, yellow) is yellow
+    assert run.rt.capture.call_count == 1
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("missing", [1, 2, 3])
+def test_occluded_lobster_uses_the_exact_resident_tongs_prompt(run, blank, camera, missing):
+    from maapetit.agent.tongs_vision import TongsVision, extract_yellow_catch_candidates
+
+    # The full resident-assist region includes the upper right of the avatar beyond the fast crop.
+    icon = _with_tool_icon(blank, x=865, y=175)
+    cands = extract_yellow_catch_candidates(icon)
+    assert TongsVision().detect(icon, candidates=cands) is not None
+    assert not run._prompt(icon, fast=True)
+    run.rt.capture.side_effect = [blank] * (missing - 1) + [icon]
+    run.detector.detect.return_value = []
+    assert run._approach(target(7, y=415), blank) is icon
+    assert run.missed == missing
+    assert all(c.args[1] == 0 and c.args[2] == beach._SNEAK_PITCH_STEP for c in camera.call_args_list)
+    assert camera.call_count == missing
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("case", ["bug", "gold", "rival", "warning", "late", "far"])
+def test_missing_box_never_releases_for_an_unrelated_or_unsafe_prompt(run, blank, yellow, case):
+    wrong = yellow
+    if case == "bug":
+        wrong = _with_tool_icon(blank, "bug_catch_icon.png")
+    elif case == "gold":
+        wrong = blank.copy()
+        cv2.circle(wrong, (648, 302), 20, (30, 205, 250), -1)
+    run.rt.capture.side_effect = [blank] * (3 if case == "late" else 0) + [wrong, TaskStopped("end")]
+    run.detector.detect.return_value = [target(1, y=415)] if case == "rival" else []
+    with pytest.raises(TaskStopped, match="end"):
+        run._pursue(target(9 if case == "warning" else 7, y=175 if case == "far" else 415), blank)
+    assert not run.releases and not run.taps and not run.catches
+    assert ("up", 0) not in run.adapter.events
+    assert not run.adapter.buttons
+    run.rt.press_key.assert_not_called()
+
+
+def test_lobster_pitch_progresses_from_first_sighting_and_restores_after_clamp(run, blank, yellow, camera):
+    observed = []
+    positions = [195, 220, 240, 260, 280, 300, 325, 350, 375, 395, 415]
+    run.detector.detect.side_effect = [[target(7, y=y)] for y in positions]
+
+    def capture():
+        assert run._held("primary_action")
+        observed.append(run.chase_dy)
+        return yellow if len(observed) == len(positions) else blank
+
+    run.rt.capture.side_effect = capture
+    run._confirm = Mock(return_value="螯龙虾")
+    run._pursue(target(7, y=180), blank)
+    assert 0 < observed[0] <= beach._SNEAK_PITCH_STEP
+    assert all(0 <= b - a <= beach._SNEAK_PITCH_STEP for a, b in zip(observed, observed[1:]))
+    assert observed[-1] == 540 and len(set(observed)) >= 9
+    assert sum(c.args[2] for c in camera.call_args_list) == 0 and run.chase_dy == 0
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("kind", [5, 7])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_sneak_turn_stops_walking_before_yaw(run, blank, yellow, camera, kind, direction):
+    off_axis = target(kind, x=640 + direction * 120, y=410)
+    held_during_turn = []
+
+    def rotate(controller, dx, dy, **kwargs):
+        if dx:
+            held_during_turn.append(set(run.adapter.held))
+            assert run._held("primary_action")
+        return True
+
+    camera.side_effect = rotate
+    run.rt.capture.side_effect = [blank, blank, yellow]
+    run.detector.detect.return_value = [off_axis]
+    assert run._approach(off_axis, blank) is yellow
+    assert held_during_turn and not any(held_during_turn)
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("kind", [5, 7])
+def test_lobster_sweep_reacquisition_faces_original_heading_and_rechecks_prompt(run, blank, yellow, kind):
+    original = target(kind, y=410)
+    shifted = target(kind, x=640 + beach.project_oblique_shift(10, 0)[0], y=410)
+    # Right look during a loss. The first yellow icon vanishes after we face the original line.
+    run.detector.detect.side_effect = [[original]] * 8 + [[]] * 4 + [[shifted], [original], [original]]
+    run.rt.capture.side_effect = [blank] * 12 + [yellow, blank, yellow]
+    assert run._approach(original, blank) is yellow
+    assert run.rt.capture.call_count == 15
+    assert abs(run.heading.total_yaw_deg) < 0.1
+    assert run.adapter.events[-3:] == [("down", ord("W")), ("up", ord("W")), ("up", 0)]
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("x,side", [(640, "A"), (630, "D")])
+def test_sideways_peek_cannot_release_until_facing_forward_again(run, blank, yellow, x, side):
+    lobster = target(7, x=x, y=410)
+    run.detector.detect.side_effect = [[lobster]] * 8 + [[], []] + [[lobster]] * 2
+    run.rt.capture.side_effect = [blank] * 10 + [yellow, yellow]
+    assert run._approach(lobster, blank) is yellow
+    assert run.rt.capture.call_count == 12
+    assert run.adapter.events[-5:] == [
+        ("down", ord(side)), ("up", ord(side)), ("down", ord("W")), ("up", ord("W")), ("up", 0),
+    ]
+    assert_single_release(run)
+
+
+def test_patrol_has_no_inactivity_timeout_after_three_minutes(run, blank):
+    run.rt.sleep(600.0)
+    assert run._frame() is blank
+    run._ensure_tongs = Mock(return_value=True)
+    run._level = Mock()
+    run._patrol = Mock(side_effect=TaskStopped("still patrolling"))
+    with pytest.raises(TaskStopped, match="still patrolling"):
+        run.run()
+    run._patrol.assert_called_once()
+
+
+@pytest.mark.parametrize("kind", [1, 6, 9])
+def test_two_minutes_is_a_per_target_limit_and_only_excludes_the_old_box(run, blank, kind):
+    obj = target(kind, y=370)
+    run.detector.detect.return_value = [obj]
+    def capture():
+        assert run.rt.capture.call_count <= 6, "target timer was extended by matches or warnings"
+        run.rt.sleep(30.0)
+        return blank
+    run.rt.capture.side_effect = capture
+    run._pursue(obj, blank)
+    assert run.rt.capture.call_count == 4
+    assert not run.adapter.held and not run.adapter.buttons
+    assert run.catches == run.taps == run.releases == 0
+    assert any("2 分钟" in c.args[0] for c in run.rt.log.call_args_list)
+    other = target(kind, x=930, y=370)
+    run.detector.detect.return_value = [obj, other]
+    assert run._detect(blank) == [other]
+    run.rt.sleep(6.0)
+    assert run._detect(blank) == [obj, other]
+
+
+def test_timeout_also_breaks_obscured_locked_pose_without_stopping_patrol(run, blank):
+    guard = target(9, y=380)
+    run.detector.detect.return_value = [guard]
+    run._blocked.side_effect = lambda frame: run.rt.capture.call_count >= 3
+    def capture():
+        assert run.rt.capture.call_count <= 6
+        run.rt.sleep(30.0)
+        return blank
+    run.rt.capture.side_effect = capture
+    run._pursue(guard, blank)
+    assert run.rt.capture.call_count == 4
+    assert not run.adapter.buttons and not run.adapter.held
+    assert run.adapter.events.count(("cleanup", 0)) == 1
+    run.rt.capture.side_effect = None
+    run.rt.sleep(200.0)
+    assert run._frame() is blank
+
+
+def test_locked_lobster_holds_through_90_second_occlusion_and_peeks_at_full_pitch(run, blank, yellow):
+    lobster = target(7, y=410)
+    run.detector.detect.side_effect = [[lobster]] * 8 + [[]] * 42 + [[target(8, x=752, y=404)]] * 2
+    run._confirm = Mock(return_value="螯龙虾")
+    sleep = run.rt.sleep.side_effect
+    steps = []
+
+    def elapsed(seconds):
+        if seconds == beach._SNEAK_SIDE_STEP_S:
+            assert run.chase_dy == 540 and run._held("primary_action")
+            assert run.adapter.held in ({ord("A")}, {ord("D")})
+            steps.append(next(iter(run.adapter.held)))
+        sleep(seconds)
+
+    def capture():
+        assert run._held("primary_action") and not run.releases
+        if run.rt.capture.call_count == 40:
+            sleep(90.0)
+        return yellow if run.rt.capture.call_count >= 51 else blank
+
+    run.rt.sleep.side_effect = elapsed
+    run.rt.capture.side_effect = capture
+    run._pursue(lobster, blank)
+    assert run.missed == 42 and run.catches == 1
+    assert steps[:4] == [ord("A"), ord("A"), ord("D"), ord("D")]
+    offset = 0
+    extremes = []
+    for key in steps:
+        offset += 1 if key == ord("D") else -1
+        assert abs(offset) * beach._SNEAK_SIDE_STEP_S <= 0.48
+        if not offset:
+            continue
+        if not extremes or offset * extremes[-1] < 0:
+            extremes.append(offset)
+        elif abs(offset) > abs(extremes[-1]):
+            extremes[-1] = offset
+    assert [v * beach._SNEAK_SIDE_STEP_S for v in extremes[:3]] == pytest.approx([-0.24, 0.36, -0.48])
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize(("x", "y"), [(671, 308), (859, 265)])
+def test_locked_lobster_widens_search_after_a_raised_pose_and_rechecks_each_step(run, blank, yellow, x, y):
+    raised = target(9, x=x, y=y)
+    steps = []
+    sleep = run.rt.sleep.side_effect
+
+    def elapsed(seconds):
+        if run._held("left") or run._held("right"):
+            assert run.chase_dy == 540 and run._held("primary_action")
+            assert seconds <= 0.12
+            steps.append((run.rt.capture.call_count, seconds))
+        sleep(seconds)
+
+    def capture():
+        assert run._held("primary_action") and not run.adapter.held
+        return yellow if run.rt.capture.call_count >= 43 else blank
+
+    run.rt.sleep.side_effect = elapsed
+    run.rt.capture.side_effect = capture
+    # A previously raised claw vanishes behind the player. A larger displacement
+    # brings the same animal back into view, well outside the normal match radius.
+    run.detector.detect.side_effect = (
+        [[raised]] * 9 + [[]] * 32 + [[target(9, x=x - 214, y=y)]] + [[target(7, x=x - 214, y=y)]] * 2
+    )
+    assert run._approach(raised, blank) is yellow
+    assert len(steps) >= 4 and len({f for f, _ in steps}) == len(steps)
+    assert all(10 <= f < 42 for f, _ in steps)
+    assert run._last_approach_target.center == (x - 214, y)
+    assert_single_release(run)
+
+
+def test_short_glimpse_during_lateral_search_preserves_the_return_path(run, blank, yellow):
+    lobster = target(7, y=415)
+    run.detector.detect.side_effect = [[lobster]] * 8 + [[], [], [lobster], [], [], [lobster], [lobster]]
+    run.rt.capture.side_effect = [blank] * 13 + [yellow] * 2
+    assert run._approach(lobster, blank) is yellow
+    sides = [code for event, code in run.adapter.events if event == "down" and code in (ord("A"), ord("D"))]
+    assert sides == [ord("A"), ord("D")]
+    assert_single_release(run)
+
+
+def test_returning_warning_interrupts_first_wide_peek_immediately(run, blank, yellow):
+    lobster = target(7, y=415)
+    run.detector.detect.side_effect = [[lobster]] * 8 + [[], []] + [[target(9, y=400)]] * 3 + [[lobster]] * 2
+    run.rt.capture.side_effect = [blank] * 13 + [yellow] * 2
+    assert run._approach(lobster, blank) is yellow
+    assert run.adapter.events.count(("down", ord("A"))) == 1
+    assert ("down", ord("D")) not in run.adapter.events
+    assert_single_release(run)
+
+
+def test_locked_lobster_requires_persistent_uncontested_icon_after_long_occlusion(run, blank, yellow):
+    lobster = target(8, y=420)
+    # One flash, a rival's icon, two cues to realign, then two new cues after the step.
+    run.detector.detect.side_effect = [[lobster]] * 2 + [[]] * 30 + [[], [target(1, y=405)]] + [[]] * 4
+    run.rt.capture.side_effect = [blank] * 32 + [yellow] * 6
+    assert run._approach(lobster, blank) is yellow
+    assert run.rt.capture.call_count == 38
+    assert_single_release(run)
+
+
+def test_locked_warning_and_temporary_overlay_never_release_or_walk(run, blank, yellow):
+    raised = target(9, y=380)
+    run._blocked.side_effect = [False, False, True, True] + [False] * 37
+    run.rt.capture.return_value = yellow
+    run.detector.detect.side_effect = [[raised]] * 2 + [[]] * 35 + [[raised], [target(7, y=390)]]
+    assert run._approach(raised, blank) is yellow
+    assert run.rt.capture.call_count == 41
+    assert run.adapter.events == [("down", 0), ("up", 0)]
+    assert_single_release(run)
+
+
+def test_confirmed_lobster_holds_at_blocked_path_and_resumes_when_clear(run, blank, yellow, monkeypatch):
+    guard = target(9, y=180)
+    monkeypatch.setattr(beach, "path_hits_deep_ocean", Mock(return_value=True))
+    run.rt.capture.side_effect = [blank] * 5 + [yellow]
+    run.detector.detect.side_effect = [[guard], [guard]] + [[target(8, y=180)]] * 3 + [[target(7, y=225)]]
+    assert run._approach(guard, blank) is yellow
+    assert beach.path_hits_deep_ocean.called
+    assert run.adapter.events == [("down", 0), ("up", 0)]
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("blocked_side", ["left", "both", "rock", "ocean", "pier"])
+def test_full_pitch_sidestep_respects_deep_water_and_reefs(run, blank, blocked_side):
+    lock = beach.ClawedLobsterLock(sightings=3, confirmed_at=0.0)
+    run._set("primary_action", True)
+    run.chase_dy = 540
+    m = _sand_left_seg().mask.copy()
+    if blocked_side == "rock":
+        run.reefs = [BeachDetection(14, 0.9, (410.0, 370.0, 545.0, 565.0))]
+    elif blocked_side in ("ocean", "pier"):
+        hazard = np.zeros((720, 1280), dtype=np.uint8)
+        hazard[460:570, 490:555] = 255
+        run.pier_segmenter = Mock(ready=True)
+        run.pier_segmenter.segment.return_value = SimpleNamespace(
+            ocean_mask=hazard if blocked_side == "ocean" else None,
+            pier_mask=hazard if blocked_side == "pier" else None,
+        )
+    else:
+        m[115:155, 90:137] = SEG_DEEP_OCEAN
+        if blocked_side == "both":
+            m[115:155, 183:230] = SEG_DEEP_OCEAN
+    run.segmenter.segment.return_value = SimpleNamespace(mask=m)
+    for _ in range(6):
+        run._peek_around_lobster(blank, lock, 660.0)
+        run.rt.sleep(1.0)
+    # The first excursion must stop at its limit if the return lane is blocked.
+    assert run.adapter.events == [("down", 0)] + (
+        [] if blocked_side == "both" else [("down", ord("D")), ("up", ord("D"))] * 2
+    )
+    assert run._held("primary_action") and not run.adapter.held
+
+
+def test_pier_appearing_between_search_steps_turns_back_early(run, blank):
+    lock = beach.ClawedLobsterLock(sightings=3, confirmed_at=0.0)
+    run._set("primary_action", True)
+    run.chase_dy = 540
+    run._peek_around_lobster(blank, lock, 671.0)
+    assert lock.side_offset == -1
+    pier = np.zeros((720, 1280), dtype=np.uint8)
+    pier[460:570, 490:555] = 255
+    run.pier_segmenter = Mock(ready=True)
+    run.pier_segmenter.segment.return_value = SimpleNamespace(ocean_mask=None, pier_mask=pier)
+    run._peek_around_lobster(blank, lock, 671.0)
+    assert lock.side_offset == 0 and run._held("primary_action")
+    assert run.adapter.events[-2:] == [("down", ord("D")), ("up", ord("D"))]
+
+
+def test_stopping_during_lateral_search_releases_held_tongs_and_movement(run, blank):
+    lobster = target(7, y=420)
+    run.detector.detect.side_effect = [[lobster]] * 8 + [[], []]
+    sleep = run.rt.sleep.side_effect
+
+    def stop(seconds):
+        if seconds == beach._SNEAK_SIDE_STEP_S:
+            assert run._held("primary_action") and run._held("left")
+            raise TaskStopped("manual stop")
+        sleep(seconds)
+
+    run.rt.sleep.side_effect = stop
+    with pytest.raises(TaskStopped, match="manual stop"):
+        run._pursue(lobster, blank)
+    assert not run.adapter.held and not run.adapter.buttons
+    assert run.adapter.events.count(("cleanup", 0)) == 1 and not run.releases
+    run.rt.press_key.assert_not_called()
+
+
+def test_lost_clawed_lobster_cannot_downgrade_or_use_unrelated_prompt(run, blank, yellow):
+    run.rt.capture.return_value = yellow
+    run.detector.detect.return_value = [target(5, x=1040, y=250)]
+    assert run._approach(target(7), blank) is None
+    assert run.missed == 28 and run._last_approach_target.class_id == 7
+    assert not run.adapter.held
+    run.rt.press_key.assert_not_called()
+
+
+def test_stopping_during_sneak_releases_all_keys(run, blank):
+    def stop():
+        assert run._held("primary_action")
+        if run.rt.capture.call_count == 1:
+            return blank
+        assert run._held("forward")
+        raise TaskStopped("end")
+
+    run.detector.detect.return_value = [target(5, y=240)]
+    run.rt.capture.side_effect = stop
+    with pytest.raises(TaskStopped, match="end"):
+        run._pursue(target(5, y=240), blank)
+    assert not run.adapter.held and not run.adapter.buttons
+    run.rt.press_key.assert_not_called()
 
 
 def test_small_seafood_keeps_sprint_in_arrival_and_looks_back_instead_of_hijacking_to_far_crab(
@@ -636,14 +1283,264 @@ def test_acquisition_gate_rejects_dry_sand_shells_and_low_conf_junk_while_keepin
     assert run._detect(blank) == [good_water_crab, rare_langoustine, rare_clawed]
 
 
+def _seagrass_seg():
+    # No sand. Both forward wings see the ocean, a left reef and grass labelled as shoal at the feet.
+    m = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
+    m[:110, :] = SEG_DEEP_OCEAN
+    m[88:150, 140:180] = SEG_OTHER
+    m[90:, :62] = SEG_OTHER
+    m[110:140, 210:] = SEG_DEEP_OCEAN
+    return SimpleNamespace(mask=m)
+
+
+@pytest.mark.parametrize("obstacle", ["left", "behind", "deep"])
+def test_seagrass_retreat_checks_rear_and_resumes_on_real_sand(run, blank, camera, obstacle):
+    slope = _seagrass_seg()
+    if obstacle == "deep":
+        slope.mask[155:174, 150:170] = SEG_DEEP_OCEAN
+    rock = (520, 450, 740, 710) if obstacle == "behind" else (0, 338, 252, 711)
+    run.detector.detect.side_effect = [[BeachDetection(14, 0.87, rock)], [], [], []]
+    run.patrol_dir = "ccw"
+    run.segmenter.segment.side_effect = [slope, slope, _sand_left_seg(), _sand_left_seg()]
+    run.rt.capture.side_effect = [blank] * 4 + [TaskStopped("done")]
+    run._walk("forward", "right")
+    with pytest.raises(TaskStopped, match="done"):
+        run._patrol()
+    assert run.adapter.events[2:4] == [("up", ord("W")), ("up", ord("D"))]
+    assert run.adapter.events.count(("down", ord("S"))) == (1 if obstacle == "left" else 0)
+    assert run._held("forward") and run._held("left")
+    assert camera.call_count == 1
+
+
+def test_seagrass_recovery_rejects_open_water_and_waits_after_one_scan(run, blank, camera):
+    slope = _seagrass_seg()
+    assert beach.faces_seagrass_edge(slope.mask)
+    assert not beach.is_beach_underfoot(slope.mask)
+    assert beach.shore_recovery_hint(slope.mask, blank) is None
+    assert beach.plan_sand_edge_route(slope.mask, patrol_dir="cw") is None
+    run.segmenter.segment.return_value = slope
+    run.rt.capture.side_effect = [blank] * 21 + [TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    assert run.adapter.events == [("down", ord("S")), ("up", ord("S"))]
+    assert camera.call_count == 12
+    run.rt.press_key.assert_not_called()
+
+
+def test_seagrass_scan_ignores_water_hint_and_stale_sand(run, blank):
+    water = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+    water[55:85, 50:130] = SEG_DEEP_OCEAN
+    assert beach.shore_recovery_hint(water, blank) is not None
+    assert beach.shore_recovery_hint(water, blank, sand_only=True) is None
+    run.segmenter.segment.return_value = _seagrass_seg()
+    assert not run._probe_shore(beach.ShoreHint(900, 0.0, "沙滩"), sand_only=True)
+    assert not run.adapter.events
+
+
 def test_initial_look_never_walks_forward_into_inland_grass_after_full_scan(run, blank, camera):
     # Regression (Round 23): when surrounded by inland grass/trees (`SEG_OTHER`), completing a full
     # 360° `_initial_look` scan must NOT blindly hold `"forward"` into the trees!
     grass = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
     run.patrol_dir = "cw"
+    for _ in range(beach._MAX_INITIAL_LOOKS):
+        run._initial_look(grass)
+    assert not run._initial_look(grass)
+    assert [c.args[1] for c in camera.call_args_list] == [-240] * 12
+    assert run.heading.estimated_laps == 0
     for _ in range(beach._MAX_INITIAL_LOOKS + 1):
         run._initial_look(grass)
+    assert camera.call_count == 12
+    run.rt.press_key.assert_not_called()
     assert ("down", ord("W")) not in run.adapter.events
+
+
+def test_scan_returns_to_best_sand_view_rechecks_and_walks_from_grass(run, blank, camera):
+    grass = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+    sand = grass.copy()
+    sand[55:90, 100:221] = SEG_BEACH_SAND
+    run.patrol_dir = "ccw"
+    for step in range(12):
+        run._initial_look(sand if step == 10 else grass, blank)
+    run.segmenter.segment.side_effect = [SimpleNamespace(mask=sand), _sand_left_seg()]
+    run._initial_look(grass, blank)
+    assert [c.args[1] for c in camera.call_args_list] == [240] * 12 + [-240, -240]
+    assert run.adapter.events == [("down", ord("W")), ("up", ord("W"))]
+    assert run.initial_looks == 0
+    run.rt.press_key.assert_not_called()
+
+
+def test_stale_sand_direction_cannot_authorize_a_step_and_scan_preserves_locked_direction(run, blank):
+    grass = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+    run.segmenter.segment.return_value = SimpleNamespace(mask=grass)
+    run.patrol_dir = "cw"
+    run.path_memory.record_cruising_heading()
+    run.path_memory.begin_detour()
+    run._initial_look(_sand_left_seg().mask, blank)
+    for _ in range(11):
+        run._initial_look(grass, blank)
+    assert not run._initial_look(grass, blank)
+    assert not run.adapter.events and run.patrol_dir == "cw"
+    assert run._scan_retry_at > beach.task_time.monotonic() and run._next_ipc_sync == 0
+    assert run.path_memory.detour_rejoin_yaw_deg() is None
+    assert run.last_ocean_mask is None and run.last_seg_mask is None
+    run.rt.press_key.assert_not_called()
+
+
+def test_pivot_only_plan_does_not_open_map(run, blank, camera, monkeypatch):
+    plan = beach.BeachRoute("ccw", "right", "deep_edge", 38.0, False, False, False, False)
+    monkeypatch.setattr(beach, "plan_sand_edge_route", Mock(return_value=plan))
+    run.rt.capture.side_effect = [blank] * 26 + [TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    run.rt.press_key.assert_not_called()
+    assert not run.adapter.held
+
+
+def test_visible_beach_resumes_patrol_during_scan_cooldown_without_map(run, blank, camera, monkeypatch):
+    from maapetit.agent.navigation import map_return
+
+    map_nav = Mock(side_effect=AssertionError("beachcombing must not open the map"))
+    monkeypatch.setattr(map_return, "return_to_coast_via_map", map_nav)
+    grass = SimpleNamespace(mask=np.full((192, 320), SEG_OTHER, dtype=np.uint8))
+    run._ensure_tongs = Mock(return_value=True)
+    run._level = Mock()
+    run.tongs = Mock(ready=True)
+    run._prompt = Mock(return_value=False)
+    run.rt.capture.side_effect = [blank] * 19 + [TaskStopped("resumed")]
+    run.segmenter.segment.side_effect = [grass] * 17 + [_sand_left_seg()] * 2
+    with pytest.raises(TaskStopped, match="resumed"):
+        run.run()
+    map_nav.assert_not_called()
+    run.rt.press_key.assert_not_called()
+    assert run._level.call_count == 1 and camera.call_count == 12
+    assert run.patrol_dir == "ccw"
+    assert ("down", ord("W")) in run.adapter.events
+    assert not run.adapter.held
+
+
+def test_loop_escape_cancels_inland_flank_on_grass(run, blank):
+    run.patrol_dir = "ccw"
+    edge = _sand_left_seg().mask.copy()
+    edge[116:154, 90:136] = SEG_OTHER
+    run.segmenter.segment.return_value = SimpleNamespace(mask=edge)
+    run._escape_obstacle_loop(1.0)
+    assert ("down", ord("A")) not in run.adapter.events
+    assert ("down", ord("W")) not in run.adapter.events
+
+
+@pytest.mark.parametrize("patrol_dir,sign", [("cw", -1), ("ccw", 1)])
+@pytest.mark.parametrize("region", ["feet", "ahead"])
+def test_pier_bypass_brakes_and_turns_seaward_as_soon_as_beach_ends(run, blank, camera, patrol_dir, sign, region):
+    run.patrol_dir = patrol_dir
+    pier = np.zeros(blank.shape[:2], dtype=np.uint8)
+    pier[80:275, 360:920] = 255
+    clear = np.zeros_like(pier)
+    run.pier_segmenter = Mock(ready=True)
+    run.pier_segmenter.segment.side_effect = [
+        SimpleNamespace(pier_mask=m, ocean_mask=clear) for m in (pier, clear, clear)
+    ]
+    edge = _sand_left_seg().mask.copy()
+    if region == "feet":
+        edge[133:157] = SEG_OTHER
+    else:
+        edge[75:130] = SEG_OTHER
+    run.segmenter.segment.side_effect = [_sand_left_seg(), _sand_left_seg(), SimpleNamespace(mask=edge)]
+    run.rt.capture.side_effect = [blank, blank, blank, TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    assert run.adapter.events == [("down", ord("W")), ("up", ord("W"))]
+    assert camera.call_args_list[-1].args[1] * sign > 0
+    assert not run.adapter.held and run.pier_hits == 1
+    assert beach.task_time.monotonic() < 1.0
+
+
+def test_pier_occlusion_keeps_dry_flank_and_heading_until_clear(run, blank, camera):
+    run.patrol_dir = "ccw"
+    # Ramp covers boots and forward view, but there is a clear sand strip on the left.
+    pier = np.zeros(blank.shape[:2], dtype=np.uint8)
+    pier[160:590, 560:] = 255
+    empty = np.zeros_like(pier)
+    sand = np.full((192, 320), SEG_BEACH_SAND, dtype=np.uint8)
+    obscured = sand.copy()
+    obscured[50:158, 140:] = SEG_OTHER
+    run.pier_segmenter = Mock(ready=True)
+    sequence = [pier] * 5 + [empty] * 4 + [pier] * 3 + [empty] * 34
+    run.pier_segmenter.segment.side_effect = [
+        SimpleNamespace(pier_mask=mask, ocean_mask=empty) for mask in sequence
+    ]
+    run.segmenter.segment.side_effect = [
+        SimpleNamespace(mask=obscured if mask is pier else sand) for mask in sequence
+    ]
+    run.rt.capture.side_effect = [blank] * len(sequence) + [TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    assert run.adapter.events[:3] == [("down", ord("A")), ("up", ord("A")), ("down", ord("W"))]
+    assert ("down", 160) not in run.adapter.events
+    assert run.pier_hits == 1 and run.initial_looks == 0
+    assert sum("已沿干沙通过码头" in c.args[0] for c in run.rt.log.call_args_list) == 1
+    camera.assert_not_called()
+
+
+def test_unconfirmed_route_cannot_restart_scan_on_every_frame(run, blank, camera):
+    grass = SimpleNamespace(mask=np.full((192, 320), SEG_OTHER, dtype=np.uint8))
+    sequence = [grass] * 4 + [_sand_left_seg(), grass] * 5
+    run.rt.capture.side_effect = [blank] * len(sequence) + [TaskStopped("end")]
+    run.segmenter.segment.side_effect = sequence
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    assert run.initial_looks == 6
+    assert sum("原地环视" in c.args[0] for c in run.rt.log.call_args_list) == 1
+    assert not run.adapter.held
+
+
+def test_reappearing_pier_during_cooldown_cannot_trigger_a_pivot(run, blank, camera):
+    run.patrol_dir = "ccw"
+    pier = np.zeros(blank.shape[:2], dtype=np.uint8)
+    pier[100:440, 560:] = 255
+    empty = np.zeros_like(pier)
+    run.pier_segmenter = Mock(ready=True)
+    sand = np.full((192, 320), SEG_BEACH_SAND, dtype=np.uint8)
+    run.segmenter.segment.return_value = SimpleNamespace(mask=sand)
+    count = 0
+
+    def coastal_frame(frame):
+        nonlocal count
+        count += 1
+        mask = empty if 2 <= count <= 31 else pier
+        return SimpleNamespace(pier_mask=mask, ocean_mask=empty)
+
+    run.pier_segmenter.segment.side_effect = coastal_frame
+    run.rt.capture.side_effect = [blank] * 43 + [TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    assert run.pier_hits == 1 and not run.adapter.held
+    camera.assert_not_called()
+
+
+def test_no_post_catch_spin_without_a_neighbour(run, blank, camera):
+    run._need_post_catch_sweep = True
+    run.rt.capture.side_effect = [blank, TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    camera.assert_not_called()
+    assert run._held("forward")
+
+
+def test_open_map_does_not_trigger_any_map_input_before_equipping(run, blank, monkeypatch):
+    frame = blank.copy()
+    assert not beach.is_map_overlay_frame(frame)
+    frame[650:] = (59, 64, 65)
+    cv2.line(frame, (1214, 32), (1230, 48), (220, 240, 250), 7)
+    cv2.line(frame, (1230, 32), (1214, 48), (220, 240, 250), 7)
+    assert beach.is_map_overlay_frame(frame)
+    run.rt.capture.side_effect = [frame, frame, blank, blank]
+    run.tongs_equip = Mock(tongs_action_ready=True)
+    equip = Mock(return_value=True)
+    monkeypatch.setattr(beach, "ensure_tongs_equipped", equip)
+    with pytest.raises(beach._Abort, match="地图遮挡"):
+        run._ensure_tongs()
+    run.rt.press_key.assert_not_called()
+    equip.assert_not_called()
 
 
 def test_inland_snowman_prop_rejected_as_reef_and_post_catch_sweep_chains_offscreen_crab(run, blank, yellow, camera):
@@ -734,19 +1631,12 @@ def test_lobsters_never_use_predictive_lead_or_clamp_ready_and_capture_on_prompt
         )
         assert dec.action not in ("catch_tap", "catch_release")
 
-    # Langoustine (5) and Clawed Lobster (7, holding LMB) capture ONLY once prompt_visible=True.
-    assert (
-        get_species_strategy(5)
-        .decide(ChaseContext(target(5), True, False, True, 0, False, 90.0, True, None, clamp_ready=False))
-        .action
-        == "catch_tap"
-    )
-    assert (
-        get_species_strategy(7)
-        .decide(ChaseContext(target(7), True, True, True, 0, False, 90.0, True, None, clamp_ready=False))
-        .action
-        == "catch_release"
-    )
+    for kind in (5, 7, 8):
+        strat = get_species_strategy(kind)
+        start = strat.decide(ChaseContext(target(kind), False, False, False, 0, False, 450.0, False, None))
+        assert start.action == "start_sneak" and start.hold_primary
+        ready = strat.decide(ChaseContext(target(kind), True, True, True, 0, False, 90.0, True, None, clamp_ready=False))
+        assert ready.action == "catch_release" and not ready.hold_primary
 
 
 def test_beachcombing_records_shore_harvest_stats_and_finishes_session(tmp_path, run, blank, yellow):

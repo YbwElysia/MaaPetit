@@ -192,14 +192,27 @@ class TestSandEdgeRoute(unittest.TestCase):
         route = vision.plan_sand_edge_route(ccw)
         assert route is not None
         self.assertEqual((route.patrol_dir, route.ocean_side, route.mode), ("ccw", "right", "sand_edge"))
-        self.assertTrue(route.forward_clear and abs(route.bearing_deg) <= 12.0)
+        self.assertTrue(route.forward_clear and route.bearing_deg < 0)
+        self.assertEqual((route.strafe, route.camera_deg, route.sprint_clear), ("left", 0, False))
 
         # CW mirror: sand on right (x >= 180), shallow shoal on left
         cw = ccw[:, ::-1].copy()
         route_cw = vision.plan_sand_edge_route(cw)
         assert route_cw is not None
         self.assertEqual((route_cw.patrol_dir, route_cw.ocean_side, route_cw.mode), ("cw", "left", "sand_edge"))
-        self.assertTrue(route_cw.forward_clear and abs(route_cw.bearing_deg) <= 12.0)
+        self.assertTrue(route_cw.forward_clear and route_cw.bearing_deg > 0)
+        self.assertEqual((route_cw.strafe, route_cw.camera_deg, route_cw.sprint_clear), ("right", 0, False))
+
+    def test_wide_dry_sand_does_not_require_water_in_every_frame(self) -> None:
+        m = np.full((192, 320), SEG_BEACH_SAND, dtype=np.uint8)
+        m[:54] = SEG_OTHER
+        m[75:142, 140:180] = SEG_OTHER
+        self.assertIsNone(vision.plan_sand_edge_route(m))
+        route = vision.plan_sand_edge_route(m, patrol_dir="ccw")
+        assert route is not None
+        self.assertEqual((route.mode, route.camera_deg, route.strafe), ("dry_sand", 0.0, None))
+        self.assertTrue(route.forward_clear)
+        self.assertFalse(route.sprint_clear)
 
     def test_ignores_isolated_shadow_blobs_and_hugs_real_border_sand(self) -> None:
         m = self._base_mask()
@@ -446,27 +459,25 @@ class TestBeachTracking(unittest.TestCase):
         orb.reset(10.8, apply_cooldown=False)
         self.assertFalse(orb.maybe_start([reef_det], m_sea_right, "ccw", now=12.0))
 
-    def test_strict_target_priority_langoustine_over_clawed_over_small_and_preemption(self) -> None:
+    def test_strict_target_priority_clawed_over_langoustine_over_small_and_preemption(self) -> None:
         crab_near = _target(1, x=640, y=460, score=0.95)
         urchin_near = _target(3, x=650, y=455, score=0.95)
-        clawed_mid = _target(7, x=520, y=300, score=0.80)
-        lang_far = _target(5, x=900, y=220, score=0.75)
-        # 海螯虾 (5) beats 螯龙虾 (7) even when farther away!
-        self.assertIs(vision.select_target([crab_near, clawed_mid, lang_far]), lang_far)
-        # 螯龙虾 (7) beats 蟹 (1) & 海胆 (3) even when farther away!
-        self.assertIs(vision.select_target([crab_near, urchin_near, clawed_mid]), clawed_mid)
-        # Mid-chase preemption: chasing crab -> preempted by clawed lobster or langoustine.
-        self.assertIs(vision.should_preempt_target(crab_near, [crab_near, clawed_mid]), clawed_mid)
-        self.assertIs(vision.should_preempt_target(clawed_mid, [clawed_mid, lang_far]), lang_far)
+        lang = _target(5, x=520, y=300, score=0.80)
+        clawed = _target(7, x=900, y=220, score=0.75)
+        self.assertIs(vision.select_target([crab_near, lang, clawed]), clawed)
+        self.assertIs(vision.select_target([crab_near, urchin_near, lang]), lang)
+        self.assertIs(vision.should_preempt_target(crab_near, [crab_near, lang]), lang)
+        self.assertIs(vision.should_preempt_target(lang, [lang, clawed]), clawed)
+        self.assertIsNone(vision.should_preempt_target(clawed, [lang, clawed]))
         # Never preempt while already sneaking or inside Arrival catch ring.
-        self.assertIsNone(vision.should_preempt_target(crab_near, [crab_near, lang_far], in_arrival=True))
-        self.assertIsNone(vision.should_preempt_target(clawed_mid, [clawed_mid, lang_far], holding_sneak=True))
+        self.assertIsNone(vision.should_preempt_target(crab_near, [crab_near, lang], in_arrival=True))
+        self.assertIsNone(vision.should_preempt_target(lang, [lang, clawed], holding_sneak=True))
         # Temporal debouncer rejects single-frame class flickers and confirms 2 consecutive hits.
         db = vision.PreemptDebouncer(min_hits=2)
-        self.assertIsNone(db.confirm(clawed_mid))
+        self.assertIsNone(db.confirm(lang))
         self.assertIsNone(db.confirm(None))  # 1-frame flicker vanished -> reset!
-        self.assertIsNone(db.confirm(lang_far))
-        self.assertIs(db.confirm(lang_far), lang_far)
+        self.assertIsNone(db.confirm(clawed))
+        self.assertIs(db.confirm(clawed), clawed)
 
     def test_pier_wall_ahead_blocks_forward_and_steers_inland_toward_ramp(self) -> None:
         # CW shoreline (deep ocean left, sand right) with a wide stone pier wall spanning BOTH sides of avatar.
@@ -534,21 +545,27 @@ class TestBeachTracking(unittest.TestCase):
         self.assertFalse(route.forward_clear)
         self.assertGreaterEqual(route.bearing_deg, 30.0)
 
-        # Closed-loop pier bypass pushes pier to seaward side, sprints past on sand, then rejoins shoreline.
-        from maapetit.agent.beachcombing.navigation import compute_pier_bypass_step
+        # Dry flank remains usable when wood occludes the forward lane.
+        from maapetit.agent.beachcombing.navigation import compute_pier_bypass_step, pier_sand_flank
         from maapetit.agent.coastal_ai import PierAbsent
 
-        step_turn = compute_pier_bypass_step(obs, "ccw", elapsed_s=0.5, clear_streak=0)
-        self.assertTrue(step_turn.active and step_turn.yaw_deg < 0.0 and not step_turn.walk_forward)
-        # Never spin in place indefinitely if standing ON the pier deck (elapsed >= 1.6s must walk forward).
-        step_walk = compute_pier_bypass_step(obs, "ccw", elapsed_s=2.0, clear_streak=0)
-        self.assertTrue(step_walk.active and step_walk.walk_forward)
-        # Never exit bypass prematurely after 0.5s just because turning left swung pier out of FOV!
-        step_hold = compute_pier_bypass_step(PierAbsent(), "ccw", elapsed_s=0.8, clear_streak=2)
-        self.assertTrue(step_hold.active and step_hold.walk_forward and not step_hold.rejoin_turn)
-        step_exit = compute_pier_bypass_step(PierAbsent(), "ccw", elapsed_s=3.5, clear_streak=2)
-        self.assertFalse(step_exit.active)
-        self.assertTrue(step_exit.rejoin_turn and step_exit.yaw_deg > 0.0)  # rejoin right toward sea!
+        pier_m[:, :555] = 0
+        self.assertTrue(pier_sand_flank(seg[:, ::-1].copy(), pier_m, "ccw"))
+        for direction, side in (("ccw", "left"), ("cw", "right")):
+            step = compute_pier_bypass_step(
+                obs, direction, elapsed_s=2, clear_streak=0, clear_walk_s=0,
+                ground_clear=False, side_clear=True, back_clear=True,
+            )
+            self.assertTrue(step.active)
+            self.assertEqual((step.walk_keys, step.yaw_deg), ((side,), 0))
+        for walked, done in ((0.1, False), (1.5, True)):
+            step = compute_pier_bypass_step(
+                PierAbsent(), "ccw", elapsed_s=3.5, clear_streak=5, clear_walk_s=walked,
+                ground_clear=True, side_clear=True, back_clear=True,
+            )
+            self.assertEqual(step.cleared, done)
+            self.assertEqual(step.walk_keys, () if done else ("forward",))
+            self.assertEqual(step.yaw_deg, 0)
 
     def test_reef_orbiter_starts_on_prominent_reef_peeks_inward_and_enforces_cooldown(self) -> None:
         from maapetit.agent.beachcombing.reef import ReefOrbiter
@@ -576,13 +593,17 @@ class TestBeachTracking(unittest.TestCase):
         ht.record_yaw(2160, 8.0, in_patrol=True)  # +270 deg -> total +360 deg = 1.0 lap
         self.assertAlmostEqual(ht.patrol_yaw_deg, 360.0)
         self.assertAlmostEqual(ht.estimated_laps, 1.0)
-        # CCW seg mask (sand left, shoal right) while locked CW -> reversal detected after 2 frames!
+        # Require consecutive opposite frames, then stable alignment before another correction.
         ccw_mask = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
         ccw_mask[:54, :] = SEG_OTHER
         ccw_mask[54:, :140] = SEG_BEACH_SAND
         ht.arm_post_chase_check()
-        self.assertFalse(ht.check_reversed(ccw_mask))
+        for _ in range(3):
+            self.assertFalse(ht.check_reversed(ccw_mask))
         self.assertTrue(ht.check_reversed(ccw_mask))
+        ht.arm_post_chase_check()
+        for _ in range(20):
+            self.assertFalse(ht.check_reversed(ccw_mask))
         self.assertEqual(ht.reversals_corrected, 1)
 
     def test_inland_dusk_grass_rejected_even_with_false_coastal_ocean_mask(self) -> None:
@@ -653,6 +674,39 @@ class TestBeachTracking(unittest.TestCase):
         self.assertTrue(route.forward_clear)
         self.assertGreater(route.bearing_deg, -15.0)
         self.assertLess(route.bearing_deg, 50.0)
+
+    def test_sunset_sand_without_seeds_guides_only_recovery_and_ignores_grass_and_ui(self) -> None:
+        from maapetit.agent.beachcombing.navigation import detour_ground_clear, shore_recovery_hint
+
+        m = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+        m[94:107, :36] = SEG_BEACH_SAND  # left cliff mislabel
+        frame = np.full((192, 320, 3), (99, 94, 19), dtype=np.uint8)
+        frame[54:130, :90] = (140, 138, 138)
+        frame[:45] = frame[72:146, 138:182] = (171, 127, 156)
+        self.assertIsNone(shore_recovery_hint(m, frame))
+        frame[65:108, 288:] = (171, 127, 156)
+        hint = shore_recovery_hint(m, frame)
+        assert hint is not None
+        self.assertEqual(hint.kind, "沙滩")
+        self.assertGreater(hint.yaw_deg, 28)
+        self.assertFalse(detour_ground_clear(m))
+        self.assertFalse(np.any(m[:, 288:] == SEG_BEACH_SAND))
+        pier = np.zeros_like(m)
+        pier[:, 288:] = 255
+        self.assertIsNone(shore_recovery_hint(m, frame, pier_mask=pier))
+        self.assertIsNone(shore_recovery_hint(m, frame, ocean_mask=pier))
+
+    def test_distant_open_sea_can_guide_a_probe_but_near_deep_water_blocks_it(self) -> None:
+        from maapetit.agent.beachcombing.navigation import shore_recovery_hint
+
+        m = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+        m[55:85, 50:130] = SEG_DEEP_OCEAN
+        hint = shore_recovery_hint(m, None)
+        assert hint is not None
+        self.assertEqual(hint.kind, "海面")
+        self.assertLess(hint.yaw_deg, 0)
+        m[108:155, 100:220] = SEG_DEEP_OCEAN
+        self.assertIsNone(shore_recovery_hint(m, None))
 
     def test_coastal_path_memory_tracks_odometry_detour_heading_and_loop_traps(self) -> None:
         from maapetit.agent.beachcombing.path_memory import CoastalPathMemory

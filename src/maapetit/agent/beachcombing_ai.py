@@ -38,6 +38,8 @@ class BeachDetection:
     class_id: int
     confidence: float
     box: tuple[float, float, float, float]  # x1, y1, x2, y2 in the original frame
+    # A conflicting pose at the same position can veto movement without changing the tracked species.
+    warning_class_id: int | None = None
 
     @property
     def center(self) -> tuple[float, float]:

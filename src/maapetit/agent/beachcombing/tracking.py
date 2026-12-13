@@ -17,10 +17,11 @@ CLAWED_FRONT = 8
 CLAWED_RAISED = 9
 LANGOUSTINE = frozenset((5, LANGOUSTINE_FRONT))
 CLAWED_LOBSTER = frozenset((7, CLAWED_FRONT, CLAWED_RAISED))
+LOBSTER_WARNINGS = frozenset((LANGOUSTINE_FRONT, CLAWED_RAISED))
 SMALL_SEAFOOD = frozenset((0, 1, 2, 3, 4))  # shrimp, crab, hermit crab, urchin, shell
 FLEEING_SMALL = frozenset((0, 1, 2))        # fast fleeing small seafood -> Lead Intercept
 
-# 0–4: small seafood; 5–6: langoustine (Tier 1); 7–9: clawed lobster (Tier 2).
+# 0–4: small seafood, 5–6: langoustine, 7–9: clawed lobster.
 # 10–14 (spiny lobster, unknown, other, fish shadow, reef rock) are never chased in v1.
 _CATCHABLE = range(10)
 _MIN_IOU = 0.25
@@ -32,16 +33,10 @@ _OBLIQUE_FOCAL_X = 900.0  # ~70° horizontal FOV at 1280×720
 
 
 def target_priority(class_id: int) -> int:
-    """Return strict species priority tier (lower number = higher priority).
-
-    Tier 0 (highest): 海螯虾 (`5, 6`) — always beats 螯龙虾 & small seafood when co-visible.
-    Tier 1:           螯龙虾 (`7, 8, 9`) — always beats small shrimp/crabs/urchins/shells.
-    Tier 2:           小型海鲜 (`0..4`: 虾/蟹/寄居蟹/海胆/贝壳).
-    Tier 99:          ignored classes (`10..14`).
-    """
-    if class_id in LANGOUSTINE:
-        return 0
+    """Lower tiers win, in order of 螯龙虾, 海螯虾, small seafood."""
     if class_id in CLAWED_LOBSTER:
+        return 0
+    if class_id in LANGOUSTINE:
         return 1
     if class_id in SMALL_SEAFOOD:
         return 2
@@ -49,7 +44,7 @@ def target_priority(class_id: int) -> int:
 
 
 def select_priority_target(detections: Iterable[BeachDetection]) -> BeachDetection | None:
-    """Select the highest-priority catchable seafood (海螯虾 > 螯龙虾 > 虾蟹海胆贝壳), nearest within tier."""
+    """Select the highest-priority catchable seafood, nearest within tier."""
     return min(
         (d for d in detections if d.class_id in _CATCHABLE),
         key=lambda d: (target_priority(d.class_id), math.dist(d.center, PLAYER_SCREEN_CENTER), -d.confidence),
@@ -81,6 +76,7 @@ def should_preempt_target(
         if d.class_id in _CATCHABLE
         and target_priority(d.class_id) < cur_tier
         and d.confidence >= min_confidence
+        and d.center[1] >= 80.0
     ]
     if not higher:
         return None
@@ -126,6 +122,106 @@ class PreemptDebouncer:
         return None
 
 
+def is_distant_clawed_side(target: BeachDetection, *, vertical_scale: float = 1.0) -> bool:
+    """Side silhouettes in the far beach band need corroboration before taking priority."""
+    return target.class_id == 7 and target.center[1] < 360.0 - 120.0 * vertical_scale
+
+
+@dataclass
+class ClawedLobsterLock:
+    """One pursuit's positive sightings and bounded side-to-side search."""
+
+    sightings: int = 0
+    confirmed_at: float | None = None
+    side_offset: int = 0
+    side_limit: int = 2
+    peak_offset: int = 0
+    returning: bool = False
+    visible_streak: int = 0
+    visible_since: float = 0.0
+    next_side: str | None = None
+    next_step_at: float = 0.0
+    clear_prompts: int = 0
+
+    @property
+    def confirmed(self) -> bool:
+        return self.confirmed_at is not None
+
+    def observe(
+        self, target: BeachDetection, now: float, *, min_confidence: float = 0.25, vertical_scale: float = 1.0,
+    ) -> bool:
+        """Require uninterrupted reliable sightings before holding through a loss."""
+        if (
+            target.class_id not in CLAWED_LOBSTER or target.warning_class_id is not None
+            or target.confidence < min_confidence
+        ):
+            self.visible_streak = 0
+            return False
+        if not self.visible_streak:
+            self.visible_since = now
+        self.visible_streak += 1
+        if self.confirmed:
+            # A single glimpse between occlusions must not reset the origin every
+            # time. If it vanishes again, come back before trying the other side.
+            if self.visible_streak >= 3:
+                self.side_offset = self.peak_offset = 0
+                self.side_limit = 2
+                self.returning = False
+                self.next_step_at = 0.0
+            elif self.side_offset:
+                self.returning = True
+            return False
+        self.sightings = max(self.sightings, self.visible_streak)
+        if self.visible_streak < 3:
+            return False
+        if is_distant_clawed_side(target, vertical_scale=vertical_scale) and now - self.visible_since < 0.40:
+            return False
+        self.confirmed_at = now
+        return True
+
+    def directions(self, target_x: float) -> tuple[str, ...]:
+        if self.side_offset:
+            outward, inward = ("left", "right") if self.side_offset < 0 else ("right", "left")
+            # If the next step is blocked, turn back early. Never go farther out
+            # after turning back, even if the return lane becomes blocked.
+            return (inward,) if self.returning else (outward, inward)
+        first = self.next_side or ("left" if target_x >= PLAYER_SCREEN_CENTER[0] else "right")
+        return (first, "right" if first == "left" else "left")
+
+    def stepped(self, side: str, now: float) -> None:
+        before = abs(self.side_offset)
+        if before == 0:
+            self.next_side = "right" if side == "left" else "left"
+        self.side_offset += -1 if side == "left" else 1
+        distance = abs(self.side_offset)
+        self.peak_offset = max(self.peak_offset, distance)
+        if distance == 0:
+            self.side_limit = min(4, self.side_limit + 1)
+        self.returning = distance > 0 and (distance < before or distance >= self.side_limit)
+        # Each pulse gets a fresh observation. Pause longer only at the outside edge.
+        self.next_step_at = now + (0.20 if distance >= self.side_limit else 0.0)
+
+    @property
+    def reacquire_radius(self) -> float:
+        """Widen the same-species gate only after actual lateral movement, up to 270 px."""
+        return 180.0 + max(0, self.peak_offset - 1) * 30.0
+
+
+def occlusion_search_turn(misses: int, swept_deg: float) -> float:
+    """Yaw before captures 5–12, measured toward the last escape direction.
+
+    Extend the early look-back once, sweep across the last sight line to the opposite side,
+    then recenter in two steps. Each new frame gets a different angle, even for a stationary target.
+    """
+    if misses == 4:
+        return 10.0
+    if 5 <= misses <= 9:
+        return (-22.0 - swept_deg) / (10 - misses)
+    if 10 <= misses <= 11:
+        return -swept_deg / (12 - misses)
+    return 0.0
+
+
 def project_oblique_shift(
     yaw_deg: float, down_dy: int, *, vertical_scale: float = 1.0,
 ) -> tuple[float, float]:
@@ -148,17 +244,26 @@ def target_overlaps_player(target: BeachDetection, *, vertical_scale: float = 1.
     return abs(cx - REFERENCE_SIZE[0] / 2) <= 135.0 and cy >= 360.0 + 95.0 * vertical_scale
 
 
-def desired_overhead_pitch(target: BeachDetection, *, vertical_scale: float = 1.0, max_dy: int = 540) -> int:
+def desired_overhead_pitch(
+    target: BeachDetection, *, vertical_scale: float = 1.0, max_dy: int = 540, chase_dy: int = 0,
+) -> int:
     """Progressive overhead camera lift (positive dy -> steeper top-down) only when target is close & centered."""
     if target.class_id not in _CATCHABLE:
         return 0
     cx, cy = target.center
-    if cy > 560.0 or abs(cx - REFERENCE_SIZE[0] / 2) > 250.0:
+    if cy > 560.0 or abs(cx - REFERENCE_SIZE[0] / 2) > (360.0 if target.class_id in CLAWED_LOBSTER else 250.0):
         return 0
     if target_overlaps_player(target, vertical_scale=vertical_scale):
         return max_dy
-    y_start = 360.0 - 100.0 * vertical_scale  # 260px at 720p (only when horizontally centered <= 230px!)
-    y_full = 360.0 + 70.0 * vertical_scale    # 430px at 720p
+    if target.class_id in CLAWED_LOBSTER or target.class_id in LANGOUSTINE:
+        # Start before the animal reaches the character's head. Undo the apparent upward
+        # displacement caused by earlier pitch steps so the lift doesn't stall halfway.
+        cy -= project_oblique_shift(0.0, chase_dy, vertical_scale=vertical_scale)[1]
+        y_start = 360.0 - 210.0 * vertical_scale
+        y_full = 360.0 + 20.0 * vertical_scale
+    else:
+        y_start = 360.0 - 100.0 * vertical_scale
+        y_full = 360.0 + 70.0 * vertical_scale
     if cy <= y_start:
         return 0
     frac = min(1.0, max(0.0, (cy - y_start) / max(1.0, y_full - y_start)))
@@ -192,6 +297,39 @@ def _iou(a: BeachDetection, b: BeachDetection) -> float:
         return 0.0
     union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - w * h
     return w * h / union
+
+
+def lobster_warning(target: BeachDetection) -> int | None:
+    """Read the observed warning pose independently of the identity used to rank the target."""
+    return target.warning_class_id or (target.class_id if target.class_id in LOBSTER_WARNINGS else None)
+
+
+def match_clawed_warning(
+    previous: BeachDetection,
+    detections: Iterable[BeachDetection],
+    *,
+    expected_shift: tuple[float, float] = (0.0, 0.0),
+) -> BeachDetection | None:
+    """Keep a clawed lobster locked when its box flickers to a front-facing langoustine.
+
+    Require overlap at the last or camera-projected location. The wider motion gate for
+    normal tracking could associate an unrelated langoustine with this lobster.
+    """
+    if previous.class_id not in CLAWED_LOBSTER:
+        return None
+    dx, dy = expected_shift
+    x1, y1, x2, y2 = previous.box
+    projected = BeachDetection(previous.class_id, previous.confidence, (x1 + dx, y1 + dy, x2 + dx, y2 + dy))
+    best = None
+    best_overlap = _MIN_IOU
+    for det in detections:
+        if det.class_id != LANGOUSTINE_FRONT:
+            continue
+        overlap = max(_iou(previous, det), _iou(projected, det))
+        if overlap >= best_overlap:
+            best_overlap = overlap
+            best = BeachDetection(previous.class_id, det.confidence, det.box, warning_class_id=det.class_id)
+    return best
 
 
 def match_target(
@@ -492,6 +630,32 @@ def quantize_wasd_8way(ground_bearing_deg: float) -> tuple[str, ...]:
     if -157.5 <= deg < -112.5:
         return ("backward", "left")
     return ("backward",)
+
+
+@dataclass
+class ChaseHeading:
+    """Remember the approach line independently of temporary look-around turns and side steps."""
+
+    keys: tuple[str, ...] = ("forward",)
+    sweep_dx: int = 0
+    sidestepped: bool = False
+
+    def remember(self, keys: tuple[str, ...]) -> None:
+        self.keys = keys
+        self.sweep_dx = 0
+        self.sidestepped = False
+
+    def relative_bearing(self, scale: float) -> float:
+        x = int("right" in self.keys) - int("left" in self.keys)
+        y = int("forward" in self.keys) - int("backward" in self.keys)
+        return math.degrees(math.atan2(x, y)) - self.sweep_dx / scale
+
+    def realign(self, scale: float) -> tuple[int, tuple[str, ...]]:
+        # WASD handles whole 45-degree sectors. Correct only the sub-sector error
+        # with the camera, without reversing unrelated steering or patrol turns.
+        bearing = self.relative_bearing(scale)
+        correction = round((bearing - 45.0 * round(bearing / 45.0)) * scale)
+        return correction, quantize_wasd_8way(bearing - correction / scale)
 
 
 @dataclass(frozen=True)

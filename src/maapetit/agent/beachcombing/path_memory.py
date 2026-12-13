@@ -71,6 +71,15 @@ class CoastalPathMemory:
         self.total_distance: float = 0.0
         self.loop_escapes: int = 0
 
+    def reset_reference(self) -> None:
+        """Map navigation moves outside our odometry. Keep session totals, discard local bearings."""
+        self.x = self.y = self.heading_deg = 0.0
+        self.cruise_heading_deg = self._detour_entry_heading = None
+        self._last_step_t = None
+        self._detour_grace_until = self._last_loop_escape_at = -999.0
+        self.samples.clear()
+        self.obstacles.clear()
+
     def record_yaw(self, delta_deg: float) -> None:
         """Integrate every camera horizontal turn into continuous unwrapped/wrapped heading."""
         if not math.isfinite(delta_deg) or abs(delta_deg) < 1e-4:

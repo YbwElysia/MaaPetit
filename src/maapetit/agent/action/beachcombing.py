@@ -19,37 +19,45 @@ from maapetit.agent.beachcombing.navigation import (
     BeachRoute,
     PatrolHeadingTracker,
     PatrolSteering,
+    ShoreHint,
     StaticStallDetector,
     build_pier_unstick_plan,
     compute_pier_bypass_step,
+    detour_ground_clear,
+    faces_seagrass_edge,
     heal_beach_seg_mask,
     infer_patrol_dir,
-    is_forward_ground_beach,
+    is_beach_underfoot,
     is_pier_blocking_oblique,
     path_hits_deep_ocean,
     patrol_dir_to_ocean_side,
+    pier_sand_flank,
     plan_sand_edge_route,
-    score_coastal_water_view,
+    shore_recovery_hint,
 )
 from maapetit.agent.beachcombing.path_memory import CoastalPathMemory
 from maapetit.agent.beachcombing.reef import ReefOrbiter, compute_reef_avoidance, reef_apf_avoidance_deg
 from maapetit.agent.beachcombing.species import ChaseContext, get_species_strategy
 from maapetit.agent.beachcombing.tool import TongsEquipVision, ensure_tongs_equipped
 from maapetit.agent.beachcombing.tracking import (
-    CLAWED_FRONT,
     CLAWED_LOBSTER,
-    CLAWED_RAISED,
+    FLEEING_SMALL,
     LANGOUSTINE,
-    LANGOUSTINE_FRONT,
+    LOBSTER_WARNINGS,
+    ChaseHeading,
     ChaseSteering,
-    PreemptDebouncer,
+    ClawedLobsterLock,
     TargetKalman2D,
     compute_chase_steering,
     desired_overhead_pitch,
     in_catch_zone,
     is_clamp_sweet_spot,
+    is_distant_clawed_side,
     is_near_level_target,
+    lobster_warning,
+    match_clawed_warning,
     match_target,
+    occlusion_search_turn,
     project_oblique_shift,
     quantize_wasd_8way,
     reacquire_fast_target,
@@ -73,7 +81,6 @@ from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.coastal_ai import CoastalSegmenterAI, PierDetected, get_coastal_segmenter
 from maapetit.agent.coastal_vision import (
     PLAYER_SCREEN_CENTER,
-    CoastalAdaptiveTracker,
     coastal_scene_motion,
     extract_shore_features,
     match_shore_progress,
@@ -111,7 +118,6 @@ from maapetit.agent.game_keys import Binding
 from maapetit.agent.game_view import DisplayProfile, scale_bottom_anchored_roi
 from maapetit.agent.harvest_stats import HarvestSessionTracker
 from maapetit.agent.img_types import Frame
-from maapetit.agent.navigation import map_return
 from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, VK_SPACE, _is_sprinting
 from maapetit.agent.navigation.controller import (
     MAX_CAMERA_PIXELS,
@@ -130,16 +136,20 @@ _LEVEL_DY = 1000
 _LEVEL_FEET_Y = 540
 _PITCH_STEP = 200
 _NEAR_STEP = 140
-_INITIAL_LOOK_DEG = 32.0
-_MAX_INITIAL_LOOKS = 14
+_SNEAK_PITCH_STEP = 60
+_SNEAK_SIDE_STEP_S = 0.12
+_SNEAK_FACE_STEP_S = 0.06
+_YAW_PX_PER_DEG = 8.0  # 720 px per quarter turn at the reference camera sensitivity.
+_MAX_INITIAL_LOOKS = 12
+_INITIAL_LOOK_DEG = 360.0 / _MAX_INITIAL_LOOKS
+_SCAN_RETRY_S = 12.0
 _MAX_MISSES = 12
-_NO_CATCH_TIMEOUT = 180.0
-_APPROACH_TIMEOUT = 15.0
+_TARGET_TIMEOUT = 120.0
+_TARGET_RETRY_DELAY = 5.0
 _APPROACH_YAW_RUN_DEG = 26.0
 _APPROACH_YAW_PIVOT_DEG = 42.0
 _APPROACH_YAW_ARRIVAL_DEG = 14.0
 _SPRINT_HYSTERESIS_S = 0.25
-_POSE_TIMEOUT = 6.0
 _CONFIRM_TIMEOUT = 2.8
 _MAX_RECHASES = 2
 _LSHIFT_BINDING = Binding("key", VK_LSHIFT)
@@ -418,7 +428,6 @@ class _BeachRun:
         self.pier_segmenter = pier_segmenter
         self.options = options
         self.network = network
-        self.tracker = CoastalAdaptiveTracker()
         self.heading = PatrolHeadingTracker(
             patrol_dir=None if options.patrol_direction == "auto" else options.patrol_direction,
         )
@@ -434,14 +443,15 @@ class _BeachRun:
         self.chase_frames = 0
         self.chase_wall_s = 0.0
         self.next_trace = 0.0
+        self.next_lobster_rejection_log = 0.0
         self.tongs = TongsVision()
         self.tongs_equip = TongsEquipVision()
         self.food = FoodVision()
         self.hud = FishingVision(fullscreen=runtime.display_profile == DisplayProfile.FULLSCREEN)
         self.dialogue = DialogueDetector(vertical_scale_fn=lambda: runtime.capture_vertical_scale)
         self.initial_looks = 0
-        self._scan_best_water = 0
-        self._scan_best_step = 0
+        self._scan_best: ShoreHint | None = None
+        self._scan_retry_at = 0.0
         self._sibling_hint_dir = 0.0
         self._need_post_catch_sweep = False
         self.sidestepped = False
@@ -452,7 +462,11 @@ class _BeachRun:
         self.reefs: list[BeachDetection] = []
         self.catches = 0
         self.exhausted_recoveries = 0
-        self.last_catch = task_time.monotonic()
+        self._target_deadline = 0.0
+        self._skipped_target: BeachDetection | None = None
+        self._skip_until = 0.0
+        self._skip_pitch = 0
+        self._skip_yaw = 0.0
         self.next_status = 0.0
         self.cooldown = 0.0
         self._move_mode = "cruise"
@@ -460,12 +474,14 @@ class _BeachRun:
         self._sprint_toggle_at = -999.0
         self._sprint_stop_at = -999.0
         self._sprint_last_frame: Frame | None = None
+        self._running_search_exit = False
         self._need_fresh_after = 0.0
         parsed = _parse_win32_controller_info(getattr(getattr(runtime, "controller", None), "info", None))
         self._fast_grabber = FastWin32Grabber(parsed[0] if parsed is not None else None)
         self._next_ipc_sync = 0.0
         self._last_confirm_radiant = False
         self._last_confirm_new = False
+        self._last_approach_target: BeachDetection | None = None
         self._harvest_stats: HarvestSessionTracker | None = (
             harvest_tracker
             if harvest_tracker is not None
@@ -497,11 +513,11 @@ class _BeachRun:
 
     @property
     def _yaw_scale(self) -> float:
-        return map_return.YAW_PX_PER_DEG
+        return _YAW_PX_PER_DEG
 
     @property
     def _pitch_scale(self) -> float:
-        return max(0.85, min(1.5, self._yaw_scale / map_return.YAW_PX_PER_DEG))
+        return max(0.85, min(1.5, self._yaw_scale / _YAW_PX_PER_DEG))
 
     def _guard(self) -> None:
         if self.rt.stopped:
@@ -527,7 +543,7 @@ class _BeachRun:
             self._guard()
 
     def _walk(self, *directions: str) -> None:
-        # Never call adapter.release() to brake: a raised clawed lobster must keep MouseLeft held.
+        # Stop WASD independently. Releasing the held tongs fires a clamp.
         was_fwd = self._held("forward")
         for key in _MOVEMENT:
             if key not in directions and self._held(key):
@@ -550,7 +566,9 @@ class _BeachRun:
             except Exception:
                 pass
 
-    def _sync_sprint(self, frame: Frame, *, want: bool, mode: str | None = None) -> None:
+    def _sync_sprint(
+        self, frame: Frame, *, want: bool, mode: str | None = None, immediate: bool = False,
+    ) -> None:
         """FSM-gated Sprint toggle (`LShift`) with steady-run hysteresis to eliminate toggle churn."""
         if mode is not None:
             self._move_mode = mode
@@ -558,9 +576,9 @@ class _BeachRun:
             return
         now = task_time.monotonic()
         if want:
-            if self._forward_since is None or (now - self._forward_since) < _SPRINT_HYSTERESIS_S:
+            if self._forward_since is None or (not immediate and now - self._forward_since < _SPRINT_HYSTERESIS_S):
                 return
-            if (now - self._sprint_toggle_at) < 1.6:
+            if now - self._sprint_toggle_at < 1.6 and not (immediate and self._sprint_stop_at == self._sprint_toggle_at):
                 return
         elif (now - self._sprint_stop_at) < 0.45:
             return
@@ -617,17 +635,24 @@ class _BeachRun:
             self.rt.sleep(0.12)
 
     @contextmanager
-    def _recovery(self) -> Generator[None]:
-        """Release input and lift ONLY pitch back to oblique view — never unwind horizontal yaw blindly."""
+    def _recovery(self, *, resume_patrol: bool = False) -> Generator[None]:
+        """Only an uninterrupted running search may hand movement straight back to patrol."""
         self.chase_dy = 0
         cancelled = False
+        carry = False
         try:
             yield
+            carry = (
+                resume_patrol and self._running_search_exit and self._held("forward")
+                and not self._held("primary_action") and not self.rt.stopped
+                and self.generation == self.adapter.generation and self.adapter.foreground()
+            )
         except (TaskStopped, _Rescan):
             cancelled = True
             raise
         finally:
-            self.adapter.release()
+            if not carry:
+                self.adapter.release()
             dy = self.chase_dy
             self.chase_dy = 0
             if (
@@ -636,12 +661,17 @@ class _BeachRun:
                 and self.generation == self.adapter.generation
                 and self.adapter.foreground()
             ):
-                while dy > 0:
-                    lift = min(240, dy)
-                    self._camera(0, -lift)
-                    dy -= lift
-                    self.rt.sleep(0.06)
-                self._guard()
+                try:
+                    while dy > 0:
+                        lift = min(240, dy)
+                        self._camera(0, -lift)
+                        dy -= lift
+                        self.rt.sleep(0.06)
+                    self._guard()
+                except BaseException:
+                    if carry:
+                        self.adapter.release()
+                    raise
 
     def _frame(self, *, fast: bool = False, in_chase: bool = False) -> Frame:
         self._guard()
@@ -664,12 +694,7 @@ class _BeachRun:
             if isinstance(net, NetworkRecovered):
                 raise _Rescan
         self._guard()
-        self._check_timeout()
         return frame
-
-    def _check_timeout(self) -> None:
-        if task_time.monotonic() - self.last_catch >= _NO_CATCH_TIMEOUT:
-            raise _Abort("连续 3 分钟没有确认到赶海收获，请检查赶海钳及角色位置。")
 
     def _blocked(self, frame: Frame) -> bool:
         return (
@@ -849,11 +874,24 @@ class _BeachRun:
                 and self._is_coastal_reef(d)
             ]
             self.reef_frame = frame if self.reefs else None
-        warnings = [d for d in detections if d.class_id in (CLAWED_RAISED, LANGOUSTINE_FRONT)]
+        warnings = [d for d in detections if d.class_id in LOBSTER_WARNINGS and d.center[1] >= 80.0]
         fish_shadows = [d for d in detections if d.class_id == 13 and d.confidence >= 0.25]
+        skipped = None
+        if self._skipped_target is not None:
+            if task_time.monotonic() >= self._skip_until:
+                self._skipped_target = None
+            else:
+                shift = project_oblique_shift(
+                    self.heading.total_yaw_deg - self._skip_yaw, self.chase_dy - self._skip_pitch,
+                    vertical_scale=self.rt.capture_vertical_scale,
+                )
+                skipped = match_target(self._skipped_target, detections, expected_shift=shift)
         result = []
         for d in detections:
-            if d.class_id not in allowed:
+            if d is skipped or d.class_id not in allowed:
+                continue
+            if d.center[1] < 80.0:
+                # Reject false detections inside the top sky / HUD bar (e.g. y=24..43).
                 continue
             if enforce_acquisition_gate and not self._passes_acquisition_gate(d):
                 continue
@@ -867,22 +905,69 @@ class _BeachRun:
                     for fs in fish_shadows
                 ):
                     continue
-            if warnings and d.class_id not in (CLAWED_RAISED, LANGOUSTINE_FRONT):
+            if warnings and d.class_id not in LOBSTER_WARNINGS:
                 warning = match_target(d, warnings)
                 x1, y1, x2, y2 = d.box
                 if warning and x1 <= warning.center[0] <= x2 and y1 <= warning.center[1] <= y2:
                     continue
+                d = match_clawed_warning(d, warnings) or d
             result.append(d)
         return result
 
-    def _detect(self, frame: Frame, *, confidence: float | None = None) -> list[BeachDetection]:
-        if confidence is None:
-            detections = self.detector.detect(frame, confidence=self.options.confidence)
-            self._guard()
-            return self._filter_detections(detections, frame, update_reefs=True, enforce_acquisition_gate=True)
-        detections = self.detector.detect(frame, confidence=confidence)
+    def _verify_distant_lobster(self, frame: Frame, candidate: BeachDetection) -> BeachDetection | None:
+        """Check a new far side silhouette at a second scale before interrupting another chase."""
+        if not is_distant_clawed_side(candidate, vertical_scale=self.rt.capture_vertical_scale):
+            return candidate
+        if candidate.confidence < self.options.confidence:
+            return None
+        if self.crop_detector is None or not self.crop_detector.ready:
+            # Custom full-frame models need not provide a compatible crop model.
+            return candidate if candidate.confidence >= 0.50 else None
+        local = self.crop_detector.detect_crop(
+            frame, candidate.center, crop_size=512, confidence=self.options.confidence,
+        )
         self._guard()
-        return self._filter_detections(detections, frame, update_reefs=True, enforce_acquisition_gate=False)
+        radius = max(12.0, min(35.0, (candidate.box[2] - candidate.box[0]) * 0.45))
+        nearby = [d for d in local if math.dist(d.center, candidate.center) <= radius]
+        best = max(nearby, key=lambda d: d.confidence, default=None)
+        if best is not None and best.class_id in CLAWED_LOBSTER and max(candidate.confidence, best.confidence) >= 0.40:
+            # A locally resolved raised pose must stop movement on this frame.
+            return best if best.class_id in LOBSTER_WARNINGS else candidate
+        now = task_time.monotonic()
+        if now >= self.next_lobster_rejection_log:
+            self.next_lobster_rejection_log = now + 2.0
+            x, y = candidate.center
+            local_label = "无匹配" if best is None else f"类别 {best.class_id}，置信度 {best.confidence:.2f}"
+            self.rt.log(
+                f"远处疑似螯龙虾（{x:.0f}, {y:.0f}）全图置信度 {candidate.confidence:.2f}，"
+                f"局部复核{local_label}，不切换目标。",
+                detail=True,
+            )
+        return None
+
+    def _detect(
+        self,
+        frame: Frame,
+        *,
+        confidence: float | None = None,
+        locked: BeachDetection | None = None,
+        expected_shift: tuple[float, float] = (0.0, 0.0),
+    ) -> list[BeachDetection]:
+        threshold = self.options.confidence if confidence is None else confidence
+        detections = self.detector.detect(frame, confidence=threshold)
+        self._guard()
+        if locked is not None and self.options.target_mode == "lobster":
+            # Preserve a warning at the locked box before the species filter discards class 6.
+            # A separate langoustine remains ineligible in clawed-lobster-only mode.
+            warning = match_clawed_warning(locked, detections, expected_shift=expected_shift)
+            if warning is not None:
+                detections = [*detections, warning]
+        filtered = self._filter_detections(
+            detections, frame, update_reefs=True, enforce_acquisition_gate=confidence is None,
+        )
+        if confidence is not None and locked is not None and locked.class_id in CLAWED_LOBSTER:
+            return filtered
+        return [hit for d in filtered if (hit := self._verify_distant_lobster(frame, d)) is not None]
 
     def _detect_crop(
         self, frame: Frame, center: tuple[float, float], *, confidence: float | None = None,
@@ -903,7 +988,16 @@ class _BeachRun:
         self.last_seg_mask = mask
         return mask
 
+    def _coastal_masks(self, frame: Frame) -> Frame | None:
+        """Keep the ocean and pier masks paired with the same view after a turn."""
+        result = self.pier_segmenter.segment(frame) if self.pier_segmenter is not None and self.pier_segmenter.ready else None
+        self._guard()
+        self.last_ocean_mask = result.ocean_mask if result is not None else None
+        return result.pier_mask if result is not None else None
+
     def _prompt(self, frame: Frame, *, fast: bool = False) -> bool:
+        # Full detection uses the resident auto-catch template, region and all five scales.
+        # TongsVision extracts the same yellow candidates internally when none are supplied.
         hit = (
             self.tongs.detect(frame, roi=CATCH_FAST_ROI, fast=True)
             if fast
@@ -916,16 +1010,112 @@ class _BeachRun:
             self.prompt_used = False
         return not self.prompt_used
 
+    def _sneak_pitch_step(self, target: BeachDetection, *, occlusion_radius: float | None = None) -> int:
+        """Bound every lift, including stationary sighting, guarding and lost-box recovery."""
+        scale = self.rt.capture_vertical_scale
+        x, y = target.center
+        if occlusion_radius is not None:
+            level_y = y - project_oblique_shift(0.0, self.chase_dy, vertical_scale=scale)[1]
+            if abs(x - PLAYER_SCREEN_CENTER[0]) > occlusion_radius or level_y < 360.0 - 130.0 * scale:
+                return 0
+            want_dy = 540
+        else:
+            want_dy = desired_overhead_pitch(target, vertical_scale=scale, chase_dy=self.chase_dy)
+        remaining = round(want_dy * self._pitch_scale) - self.chase_dy
+        return min(round(_SNEAK_PITCH_STEP * self._pitch_scale), remaining) if remaining >= 10 else 0
+
+    def _begin_sneak(self, frame: Frame) -> None:
+        """Brake on sight and keep the tongs held through warning poses and brief occlusions."""
+        self._walk()
+        if not self._held("primary_action"):
+            self._sync_sprint(frame, want=False, mode="sneak")
+            self._set("primary_action", True)
+            self._need_fresh_after = wall_time.monotonic()
+            self.rt.log("发现虾类目标，已停步并按住赶海钳左键潜行。", detail=True)
+
+    def _peek_around_lobster(self, frame: Frame, lock: ClawedLobsterLock, target_x: float) -> bool:
+        """Move one segment of a bounded lateral search, then inspect a new frame."""
+        now = task_time.monotonic()
+        if now < lock.next_step_at or not self._held("primary_action"):
+            return False
+        lock.next_step_at = now + 0.40
+        self._walk()
+        seg = self._segment(frame)
+        if seg is None or faces_seagrass_edge(seg):
+            return False
+        pier = self._coastal_masks(frame)
+        blocked = seg == SEG_DEEP_OCEAN
+        for mask in (self.last_ocean_mask, pier):
+            if mask is not None and mask.size:
+                blocked |= cv2.resize(mask, (seg.shape[1], seg.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+        for side in lock.directions(target_x):
+            if not detour_ground_clear(seg, side, ocean_mask=self.last_ocean_mask, pier_mask=pier):
+                continue
+            # Require a clear corridor directly beside the avatar, even when most of
+            # the wider lane is marked as shallow water.
+            x0, x1 = (100, 142) if side == "left" else (178, 220)
+            if np.mean(blocked[119:154, x0:x1]) > 0.08:
+                continue
+            if any(r.box[0] < x1 * 4 and r.box[2] > x0 * 4 and r.box[3] > 440 for r in self.reefs):
+                continue
+            self._walk(side)
+            try:
+                self.rt.sleep(_SNEAK_SIDE_STEP_S)
+            finally:
+                self._walk()
+            lock.stepped(side, task_time.monotonic())
+            self._need_fresh_after = wall_time.monotonic()
+            if abs(lock.side_offset) == lock.side_limit:
+                self.rt.log(
+                    f"螯龙虾暂时不可见，保持按住左键，已向{'左' if side == 'left' else '右'}横移"
+                    f" {round(lock.side_limit * _SNEAK_SIDE_STEP_S * 1000)} 毫秒，停步观察。",
+                    detail=True,
+                )
+            return True
+        return False
+
+    def _search_lane_clear(self, frame: Frame, keys: tuple[str, ...]) -> bool:
+        """Check the next short movement against the current view, including the pier mask."""
+        seg = self._segment(frame)
+        if seg is None:
+            return False
+        pier = self._coastal_masks(frame)
+        if not all(detour_ground_clear(seg, key, ocean_mask=self.last_ocean_mask, pier_mask=pier) for key in keys):
+            return False
+        center = 460 if "left" in keys else 820 if "right" in keys else 640
+        return not any(
+            reef.box[0] < center + 85 and reef.box[2] > center - 85 and reef.box[3] >= 430
+            for reef in self.reefs
+        )
+
+    def _face_approach_line(self, frame: Frame, course: ChaseHeading) -> int | None:
+        """Face the pre-search heading while still holding the tongs. Caller must get a fresh cue."""
+        self._walk()
+        correction, keys = course.realign(self._yaw_scale)
+        if not self._search_lane_clear(frame, keys):
+            return None
+        if correction:
+            self._camera(correction)
+        self._walk(*keys)
+        try:
+            self.rt.sleep(_SNEAK_FACE_STEP_S)
+        finally:
+            self._walk()
+        course.remember(keys)
+        self._need_fresh_after = wall_time.monotonic()
+        self.rt.log("按住赶海钳，沿搜索前的方向短步摆正，重新确认黄色提示。", detail=True)
+        return correction
+
     def _catch(self, frame: Frame, *, clawed: bool) -> Frame | None:
         self._walk()
         self._guard()
         self.prompt_used = True
         self.prompt_retry_at = math.inf
-        if clawed or self._held("primary_action"):
-            # Release IS the capture when holding MouseLeft (clawed lobster sneak, or if a langoustine/crab
-            # flickered briefly to class 9 while sneaking); never call press_key while LMB is already held!
+        if self._held("primary_action"):
             self._set("primary_action", False)
             self.releases += 1
+        elif clawed:
+            return None
         elif not self.rt.press_key("primary_action", post_delay=0):
             self.prompt_retry_at = task_time.monotonic() + 2.5
             return None
@@ -935,10 +1125,15 @@ class _BeachRun:
         return frame
 
     def _approach(
-        self, target: BeachDetection | None, frame: Frame, *, prompt: bool | None = None,
+        self, target: BeachDetection | None, frame: Frame, *, prompt: bool | None = None, retry: bool = False,
     ) -> Frame | None:
         """High-FPS closed-loop pursuit driven by per-species strategies, Kalman Lead-Intercept & APF reefs."""
-        deadline = task_time.monotonic() + _APPROACH_TIMEOUT
+        if not retry:
+            self._target_deadline = task_time.monotonic() + _TARGET_TIMEOUT
+        lock = ClawedLobsterLock()
+        course = ChaseHeading()
+        self._running_search_exit = False
+        path_blocked = False
         pose_since = None
         misses = 0
         close = False
@@ -948,19 +1143,27 @@ class _BeachRun:
         last_cam_turn_deg = 0.0
         last_cam_pitch_dy = 0
         prompt_streak = 0
+        occluded_by_player = False
         escape_dir = 0.0
+        search_dir = 1.0
+        swept_deg = 0.0
+        search_base_yaw = 0.0
+        search_base_pitch = 0
         step_idx = 0
         in_arrival_now = False
         approach_wall_t0 = wall_time.monotonic()
         last_kf_wall = approach_wall_t0
         approach_frames = 0
         entry_cautious = target is not None and get_species_strategy(target.class_id).cautious
-        if prompt is None:
-            prompt = self._prompt(frame, fast=not entry_cautious)
-        entry_brake = prompt or target is None or get_species_strategy(target.class_id).should_brake_on_entry(
-            target, prompt_visible=prompt,
-        )
-        if entry_brake:
+        if not entry_cautious and prompt is None:
+            prompt = self._prompt(frame, fast=True)
+        if entry_cautious:
+            self._begin_sneak(frame)
+            prompt = self._prompt(frame, fast=False)
+        elif target is None or (
+            target.class_id not in FLEEING_SMALL
+            and get_species_strategy(target.class_id).should_brake_on_entry(target, prompt_visible=bool(prompt))
+        ):
             self._walk()
             self._sync_sprint(frame, want=False, mode="sneak")
         if target is None:
@@ -968,8 +1171,8 @@ class _BeachRun:
                 return self._catch(frame, clawed=False)
             return None
         current = target
+        self._last_approach_target = target
         kf = TargetKalman2D(*target.center)
-        preempt_guard = PreemptDebouncer(min_hits=2)
         self.acquired += 1
         self.next_trace = 0.0
         x, y = target.center
@@ -978,12 +1181,20 @@ class _BeachRun:
             detail=True,
         )
         try:
-            while task_time.monotonic() < deadline:
+            while task_time.monotonic() < self._target_deadline:
                 self._guard()
                 step_idx += 1
                 kind = current.class_id
                 strategy = get_species_strategy(kind)
+                running = kind in FLEEING_SMALL and not self._held("primary_action")
                 scale = self.rt.capture_vertical_scale
+                if not misses and self._held("primary_action") and lock.observe(
+                    current, task_time.monotonic(), min_confidence=self.options.confidence, vertical_scale=scale,
+                ):
+                    self.rt.log(
+                        f"已多帧确认螯龙虾（连续 {lock.sightings} 帧），保持按住左键，遮挡时分段横移，等黄色赶海钳提示。",
+                        detail=True,
+                    )
                 feet = 360 + (_LEVEL_FEET_Y - 360 - self.chase_dy * 0.06 / self._pitch_scale) * scale
                 x, y = current.center
                 raw_dist = math.hypot(x - PLAYER_SCREEN_CENTER[0], (feet - y) / max(0.5, scale))
@@ -1021,7 +1232,7 @@ class _BeachRun:
                 decision = strategy.decide(
                     ChaseContext(
                         target=current,
-                        prompt_visible=prompt,
+                        prompt_visible=bool(prompt) and (misses == 0 if running else misses < 4 or lock.clear_prompts >= 2),
                         holding_primary=self._held("primary_action"),
                         in_catch_zone=near,
                         misses=misses,
@@ -1030,26 +1241,49 @@ class _BeachRun:
                         in_arrival=steer.in_arrival,
                         strafe_dir=steer.strafe_dir,
                         clamp_ready=clamp_ready,
+                        occluded_by_player=occluded_by_player,
                     )
                 )
 
+                # Start lifting even on the first stationary frame, and keep the animal in
+                # sight during a pose wait without touching WASD or releasing the tongs.
+                if (
+                    strategy.cautious and not misses and decision.action in ("approach", "wait_pose")
+                    and (step_idx == 1 or pose_since is not None or decision.action == "wait_pose")
+                ):
+                    lift = self._sneak_pitch_step(current)
+                    if lift:
+                        self._camera(0, lift)
+                        self.chase_dy += lift
+                        expected = project_oblique_shift(0.0, lift, vertical_scale=scale)
+                        last_cam_turn_deg, last_cam_pitch_dy = 0.0, lift
+                        moved_big = True
                 if decision.action == "wait_pose":
-                    self._walk()
-                    self._sync_sprint(frame, want=False, mode=decision.move_mode)
-                    if decision.hold_primary:
-                        self._set("primary_action", True)
+                    self._begin_sneak(frame)
                     if pose_since is None:
                         pose_since = task_time.monotonic()
                         if decision.log_message:
                             self.rt.log(decision.log_message)
-                    if task_time.monotonic() - pose_since >= _POSE_TIMEOUT:
-                        return None
                 elif decision.action == "start_sneak":
                     pose_since = None
-                    self._walk()
-                    self._sync_sprint(frame, want=False, mode=decision.move_mode)
-                    self._set("primary_action", True)
-                    misses = 0
+                    self._begin_sneak(frame)
+                elif (
+                    strategy.cautious and (course.sweep_dx or course.sidestepped)
+                    and (not misses or decision.action == "catch_release")
+                ):
+                    # A/D changes the avatar's facing even after the key is released.
+                    # Never fire using a prompt from before we realigned.
+                    correction = self._face_approach_line(frame, course)
+                    if correction is not None:
+                        path_blocked = False
+                        last_cam_turn_deg, last_cam_pitch_dy = correction / self._yaw_scale, 0
+                        expected = project_oblique_shift(last_cam_turn_deg, 0, vertical_scale=scale)
+                        last_angle = 0.0
+                        moved_big = True
+                    else:
+                        self._walk()
+                        self.rt.sleep(0.045)
+                    prompt_streak = lock.clear_prompts = 0
                 elif decision.action == "catch_release":
                     return self._catch(frame, clawed=True)
                 elif decision.action == "catch_tap":
@@ -1058,14 +1292,26 @@ class _BeachRun:
                     was_waiting = pose_since is not None
                     pose_since = None
                     close = close or (not misses and is_near_level_target(current, vertical_scale=scale))
-                    # For fast small seafood (`not strategy.cautious`), NEVER slam the brakes on a single
-                    # 55ms dropped frame (`misses == 1`) — keep sprint momentum continuous!
-                    if misses >= (1 if strategy.cautious else 2):
+                    # A missed pose may hide a warning. Only small seafood can coast for one frame.
+                    if strategy.cautious and (step_idx == 1 or was_waiting):
+                        # Wait for a fresh observation after pressing LMB or a warning clearing.
+                        self._walk()
+                    elif running and misses:
+                        keys = quantize_wasd_8way(course.relative_bearing(self._yaw_scale))
+                        if "forward" not in keys:
+                            keys = ("forward", "left" if "left" in keys else "right")
+                        if not self._search_lane_clear(frame, keys):
+                            self._walk()
+                            self.rt.log("虾蟹搜索方向受阻，交回沙滩寻路。", detail=True)
+                            return None
+                        self._walk(*keys)
+                        self._sync_sprint(frame, want=True, mode="sprint_chase", immediate=True)
+                    elif misses >= (1 if strategy.cautious else 2):
                         self._walk()
                     elif misses == 0:
                         angle = steer.angle_deg
                         apf_deg = 0.0
-                        if not steer.in_arrival and self.reefs:
+                        if not strategy.cautious and not steer.in_arrival and self.reefs:
                             pref_side = 1.0 if (x - PLAYER_SCREEN_CENTER[0]) >= 0.0 else -1.0
                             apf_deg = reef_apf_avoidance_deg(
                                 [r.box for r in self.reefs],
@@ -1077,12 +1323,14 @@ class _BeachRun:
                         if abs(x - PLAYER_SCREEN_CENTER[0]) >= 24.0:
                             escape_dir = 1.0 if x > PLAYER_SCREEN_CENTER[0] else -1.0
                         moving = self._held("forward")
-                        if not strategy.cautious:
+                        if not strategy.cautious or strategy.name == "clawed_lobster":
                             # Compute camera yaw FIRST, then subtract `cam_turn_deg` from `ground_bearing_deg`
-                            # so 8-way WASD covers ONLY the residual angle (eliminates camera+WASD double overshoot
-                            # and keeps the avatar body facing dead-straight 12:00 when approaching to clamp!).
+                            # so 8-way WASD covers ONLY the residual angle (eliminates camera+WASD double overshoot;
+                            # for clawed lobsters, keeps walking straight toward the lobster even from side/overhead view!).
                             if steer.in_arrival:
                                 yaw_cap, kd = _APPROACH_YAW_ARRIVAL_DEG, 0.28
+                            elif strategy.name == "clawed_lobster":
+                                yaw_cap, kd = 22.0, 0.22
                             else:
                                 yaw_cap = _APPROACH_YAW_RUN_DEG if abs(steer.ground_bearing_deg) <= 67.5 else _APPROACH_YAW_PIVOT_DEG
                                 kd = 0.16
@@ -1090,6 +1338,8 @@ class _BeachRun:
                             cam_turn_now = float(yaw) / self._yaw_scale
                             residual_bearing = steer.ground_bearing_deg - cam_turn_now
                             move_keys: list[str] = list(quantize_wasd_8way(residual_bearing))
+                            if running and "forward" not in move_keys:
+                                move_keys = ["forward", "left" if residual_bearing < 0.0 else "right"]
                             advance = "forward" in move_keys
                             if abs(apf_deg) >= 8.0:
                                 apf_side = "left" if apf_deg < 0.0 else "right"
@@ -1102,24 +1352,25 @@ class _BeachRun:
                                 aligned = abs(angle) <= (32.0 if moving else 24.0) and steer.ahead_px > 18.0
                             advance = aligned and not (was_waiting and near)
                             move_keys = ["forward"] if advance else []
-                            if abs(apf_deg) >= 8.0:
-                                move_keys.append("left" if apf_deg < 0.0 else "right")
-                            elif decision.allow_strafe and steer.strafe_dir is not None:
-                                move_keys.append(steer.strafe_dir)
                             if steer.in_arrival:
                                 yaw_cap, kd = _APPROACH_YAW_ARRIVAL_DEG, 0.28
                             else:
                                 yaw_cap = _APPROACH_YAW_RUN_DEG if advance else _APPROACH_YAW_PIVOT_DEG
                                 kd = 0.16
                             yaw = _yaw_step(angle, last_angle, self._yaw_scale, limit=yaw_cap, deadband=2.2, kd=kd)
+                            if advance:
+                                move_keys = list(quantize_wasd_8way(steer.ground_bearing_deg - yaw / self._yaw_scale))
                         last_angle = angle
-                        want_dy = desired_overhead_pitch(current, vertical_scale=scale, max_dy=540)
-                        if close and abs(x - PLAYER_SCREEN_CENTER[0]) <= 250.0 and y <= 560.0:
-                            want_dy = max(want_dy, 360)
-                        want_dy_scaled = round(want_dy * self._pitch_scale)
-                        remaining = want_dy_scaled - self.chase_dy
-                        down = min(round(_NEAR_STEP * self._pitch_scale), remaining) if remaining >= 40 else 0
-                        if advance and steer.ahead_px > 135.0 and (step_idx == 1 or step_idx % 6 == 0):
+                        if strategy.cautious:
+                            down = self._sneak_pitch_step(current)
+                        else:
+                            want_dy = desired_overhead_pitch(current, vertical_scale=scale, max_dy=540)
+                            if close and abs(x - PLAYER_SCREEN_CENTER[0]) <= 250.0 and y <= 560.0:
+                                want_dy = max(want_dy, 360)
+                            remaining = round(want_dy * self._pitch_scale) - self.chase_dy
+                            down = min(round(_NEAR_STEP * self._pitch_scale), remaining) if remaining >= 40 else 0
+                        check_path = step_idx == 1 or step_idx % 6 == 0 or (strategy.cautious and not moving)
+                        if advance and steer.ahead_px > 135.0 and check_path:
                             seg_mask = self._segment(frame)
                             if seg_mask is not None and path_hits_deep_ocean(
                                 seg_mask,
@@ -1128,21 +1379,34 @@ class _BeachRun:
                                 reef_boxes=[r.box for r in self.reefs],
                             ):
                                 self._walk()
-                                self.rt.log("目标路径经过深海，放弃追击并回到沙边。")
-                                return None
-                        # Engage synchronized 8-way WASD IMMEDIATELY alongside camera rotation (zero action/view lag!).
-                        if move_keys:
-                            self._walk(*move_keys)
-                            self._sync_sprint(frame, want=decision.want_sprint, mode=decision.move_mode)
-                        else:
+                                if not lock.confirmed:
+                                    self.rt.log("目标路径经过深海，放弃追击并回到沙边。")
+                                    return None
+                                if not path_blocked:
+                                    self.rt.log("螯龙虾前方有深海，停止移动并保持按住左键。", detail=True)
+                                path_blocked = True
+                                move_keys = []
+                            elif lock.confirmed and seg_mask is not None:
+                                path_blocked = False
+                        if path_blocked and "forward" in move_keys:
+                            move_keys = []
+                        if strategy.cautious and yaw:
                             self._walk()
-                            if strategy.cautious:
-                                self._sync_sprint(frame, want=False, mode=decision.move_mode)
+                        else:
+                            self._walk(*move_keys)
+                        if move_keys:
+                            course.remember(tuple(move_keys))
+                            if not strategy.cautious:
+                                self._sync_sprint(
+                                    frame, want=decision.want_sprint, mode=decision.move_mode, immediate=running,
+                                )
                         moved_big = abs(yaw) > 90 or down != 0
                         last_cam_turn_deg = float(yaw) / self._yaw_scale
                         last_cam_pitch_dy = int(down)
                         if yaw or down:
                             self._camera(yaw, down)
+                            if strategy.cautious and yaw:
+                                self._walk(*move_keys)
                             self.chase_dy += down
                             expected = project_oblique_shift(yaw / self._yaw_scale, down, vertical_scale=scale)
                         else:
@@ -1159,31 +1423,61 @@ class _BeachRun:
                                 detail=True,
                             )
 
-                max_misses = 28 if self._held("primary_action") else _MAX_MISSES
-                if misses >= max_misses:
-                    self.rt.log(f"连续 {misses} 帧未匹配目标，恢复巡逻。")
+                max_misses = 28 if (self._held("primary_action") or strategy.cautious) else _MAX_MISSES
+                if not lock.confirmed and misses >= max_misses:
+                    self._running_search_exit = running and self._held("forward")
+                    reason = f"疑似螯龙虾最长连续匹配 {lock.sightings} 帧，未锁定。" if kind in CLAWED_LOBSTER else ""
+                    self.rt.log(f"{reason}连续 {misses} 帧未匹配目标，恢复巡逻。")
                     return None
-                self.rt.sleep(0.008 if moved_big else 0.004)
+                if lock.confirmed and misses == max_misses:
+                    self.rt.log("螯龙虾暂时被遮挡，继续按住左键搜索。", detail=True)
+                searching = 4 <= misses < _MAX_MISSES
+                if lock.confirmed and misses >= _MAX_MISSES:
+                    self.rt.sleep(0.065)
+                elif searching:
+                    # Give the game a render interval, then require a newer capture from the fast grabber.
+                    self.rt.sleep(0.032)
+                    self._need_fresh_after = wall_time.monotonic()
+                else:
+                    self.rt.sleep(0.008 if moved_big else 0.004)
                 moved_big = False
                 frame = self._frame(fast=True, in_chase=True)
+                while task_time.monotonic() < self._target_deadline and self._blocked(frame):
+                    self._walk()
+                    if not lock.confirmed:
+                        return None
+                    # Keep the button down through temporary overlays, without moving or
+                    # acting on the obscured frame. _frame still enforces stop and focus.
+                    lock.clear_prompts = 0
+                    self.rt.sleep(0.12)
+                    frame = self._frame(fast=True, in_chase=True)
+                if task_time.monotonic() >= self._target_deadline:
+                    break
                 now_wall = wall_time.monotonic()
                 dt_kf = max(0.01, min(0.25, now_wall - last_kf_wall))
                 last_kf_wall = now_wall
                 approach_frames += 1
-                if self._blocked(frame):
-                    return None
-                # For cautious lobsters (海螯虾/螯龙虾), scan the full central/upper-right catch ROI
-                # (no predictive gating — trigger purely on the yellow tongs catch icon!).
-                prompt = self._prompt(frame, fast=not strategy.cautious)
-                if prompt and (strategy.cautious or misses > 0):
-                    self._walk()
+                if searching and not running:
+                    # The old water mask belongs to a different heading and could veto a real re-lock.
+                    self._segment(frame)
+                    self._coastal_masks(frame)
                 pred_xy = kf.predict(dt_kf, cam_shift=expected)
+                # Kalman prediction consumes one camera delta. Matching still starts at the last real box.
+                match_shift = (
+                    project_oblique_shift(
+                        search_base_yaw + search_dir * swept_deg,
+                        self.chase_dy - search_base_pitch,
+                        vertical_scale=scale,
+                    )
+                    if searching or (strategy.cautious and misses) else expected
+                )
                 track_conf = max(0.14, self.options.confidence * 0.65)
                 detections: list[BeachDetection] | None = None
                 full_scan_ran = False
                 use_crop = (
                     misses == 0
-                    and not preempt_guard.pending
+                    # A crop around a crab can hide a newly visible lobster for five frames.
+                    and (current.class_id in CLAWED_LOBSTER or self.options.target_mode != "all")
                     and (step_idx % 6 != 0)
                     and self.crop_detector is not None
                     and self.crop_detector.ready
@@ -1191,18 +1485,58 @@ class _BeachRun:
                 if use_crop:
                     detections = self._detect_crop(frame, pred_xy, confidence=track_conf)
                 match = (
-                    match_target(current, detections, expected_shift=expected)
+                    match_target(current, detections, expected_shift=match_shift)
                     if detections is not None
                     else None
                 )
                 if match is None:
-                    detections = self._detect(frame, confidence=track_conf)
+                    if use_crop and strategy.cautious:
+                        # Do not keep moving while a full-frame inference checks a lost pose.
+                        self._walk()
+                    detections = self._detect(frame, confidence=track_conf, locked=current, expected_shift=match_shift)
                     full_scan_ran = True
-                    match = match_target(current, detections, expected_shift=expected)
+                    match = match_target(current, detections, expected_shift=match_shift)
+                    if match is None:
+                        match = match_clawed_warning(current, detections, expected_shift=match_shift)
+                    if match is None and lock.confirmed and (lock.side_offset or misses >= _MAX_MISSES):
+                        # A wider excursion can push the target well beyond the normal 64 px gate.
+                        match = reacquire_fast_target(
+                            current, (d for d in detections if d.confidence >= self.options.confidence),
+                            max_radius=lock.reacquire_radius,
+                        )
                     if match is None and current.class_id not in CLAWED_LOBSTER:
                         match = reacquire_fast_target(current, detections)
-                # Mid-chase strict priority preemption (multi-frame debounced to reject 1-frame flickers):
-                # 海螯虾 > 螯龙虾 > 小型虾蟹海胆贝壳.
+                if (match is None and strategy.cautious) or (match is not None and lobster_warning(match) is not None):
+                    self._walk()
+                # Brake before prompt matching. The first eligible lobster starts a continuous
+                # hold, even when another target was in a sprint or near the player.
+                better = should_preempt_target(
+                    current, detections or (), min_confidence=self.options.confidence,
+                )
+                if better is not None:
+                    self._begin_sneak(frame)
+                cautious_frame = strategy.cautious or better is not None
+                prompt = self._prompt(frame, fast=not cautious_frame)
+                if prompt and (cautious_frame or (misses > 0 and not running)):
+                    self._walk()
+                # In the steeper view the animal can disappear behind the head above the
+                # usual feet box. Restore the last confirmed position to the level view.
+                observed_pitch = search_base_pitch if misses else self.chase_dy - last_cam_pitch_dy
+                level_y = y - project_oblique_shift(0.0, observed_pitch, vertical_scale=scale)[1]
+                near_body = (
+                    target_overlaps_player(current, vertical_scale=scale) or raw_dist <= 155.0
+                    or (abs(x - PLAYER_SCREEN_CENTER[0]) <= 105.0 and level_y >= 360.0 - 20.0 * scale)
+                )
+                occluded_by_player = (
+                    strategy.cautious and match is None and not detections and near_body
+                    and lobster_warning(current) is None
+                )
+                # After a long occlusion, require two new, uncontested tongs icons after
+                # the sweep has recentered. Time and a stale box can never trigger a release.
+                if lock.confirmed and misses >= _MAX_MISSES and occluded_by_player and prompt:
+                    lock.clear_prompts += 1
+                else:
+                    lock.clear_prompts = 0
                 if full_scan_ran:
                     if detections:
                         others = [
@@ -1216,47 +1550,89 @@ class _BeachRun:
                             sib = select_priority_target(others)
                             if sib is not None:
                                 self._sibling_hint_dir = 1.0 if sib.center[0] >= PLAYER_SCREEN_CENTER[0] else -1.0
-                    cand = (
-                        should_preempt_target(
-                            current,
-                            detections or (),
-                            min_confidence=self.options.confidence,
-                            in_arrival=in_arrival_now,
-                            holding_sneak=self._held("primary_action"),
-                        )
-                        if detections
-                        else None
-                    )
-                    better = preempt_guard.confirm(cand)
                     if better is not None:
+                        step_idx = 0
                         self.rt.log(
                             f"发现更高优先级目标 {better.class_id}（{better.center[0]:.0f}, {better.center[1]:.0f}），"
                             f"切换追捕（原目标 {current.class_id}）。",
                             detail=True,
                         )
                         current, misses = better, 0
+                        self._target_deadline = task_time.monotonic() + _TARGET_TIMEOUT
+                        course = ChaseHeading()
+                        self._last_approach_target = better
                         kf.reset(*better.center)
                         expected = (0.0, 0.0)
                         pose_since = None
+                        close = False
+                        prompt_streak = 0
+                        last_angle = escape_dir = last_cam_turn_deg = 0.0
+                        last_cam_pitch_dy = 0
                         continue
                 if match is None:
+                    lock.visible_streak = 0
                     misses += 1
                     self.missed += 1
                     kvx = kf.vel[0]
+                    if misses == 1:
+                        swept_deg = 0.0
+                        search_base_yaw = last_cam_turn_deg
+                        search_base_pitch = self.chase_dy - last_cam_pitch_dy
+                        search_dir = (
+                            (1.0 if kvx > 35.0 else (-1.0 if kvx < -35.0 else escape_dir))
+                            or (1.0 if current.center[0] >= PLAYER_SCREEN_CENTER[0] else -1.0)
+                        )
+                    # The previous camera delta was consumed by predict(). Only apply new movement once.
+                    expected = (0.0, 0.0)
                     off_center = abs(current.center[0] - PLAYER_SCREEN_CENTER[0])
                     was_close = close or in_arrival_now or current.center[1] >= 310.0
                     fleeing_side = off_center >= 220.0 or abs(kvx) >= 65.0
                     should_turn_back = (
                         not self._held("primary_action")
                         and get_species_strategy(current.class_id).allow_lookback
-                        and current.class_id not in (CLAWED_RAISED, LANGOUSTINE_FRONT)
+                        and lobster_warning(current) is None
                         and (
-                            (fleeing_side and ((misses in (1, 3) and off_center >= 220.0) or misses in (2, 4)))
-                            or (was_close and misses in (2, 3, 4))
+                            (fleeing_side and ((misses in (1, 3) and off_center >= 220.0) or misses == 2))
+                            or (was_close and misses in (2, 3))
                         )
                     )
-                    if was_close and not fleeing_side and misses == 1 and not self._held("primary_action"):
-                        # Single-frame close occlusion: tilt camera slightly steeper WITHOUT releasing W/Sprint!
+                    search_turn = occlusion_search_turn(misses, swept_deg)
+                    if misses == 4:
+                        mode = "保持疾跑换角度搜索" if running else "停步换角度搜索"
+                        self.rt.log(f"连续 4 帧未匹配目标，{mode}。", detail=True)
+                    after_sweep = lock.confirmed and misses >= _MAX_MISSES
+                    if strategy.cautious and (misses <= 3 or after_sweep):
+                        # Hold position and LMB. A fresh icon at the character is already enough
+                        # for the next decision, so don't change its view before releasing.
+                        if prompt and occluded_by_player:
+                            continue
+                        # Only widen the view after the sweep has returned to its starting yaw.
+                        radius = 240.0 if after_sweep else 200.0
+                        lift_cam = self._sneak_pitch_step(current, occlusion_radius=radius)
+                        if lift_cam:
+                            self._camera(0, lift_cam)
+                            self.chase_dy += lift_cam
+                            expected = project_oblique_shift(0.0, lift_cam, vertical_scale=scale)
+                            last_cam_turn_deg, last_cam_pitch_dy = 0.0, lift_cam
+                            moved_big = True
+                        elif (
+                            lock.confirmed and misses >= 2 and not prompt
+                            and (
+                                # Distant targets can leave the top of the screen at full pitch.
+                                # After a complete sweep, peek at the highest still usable pitch.
+                                (after_sweep and off_center <= radius)
+                                or (
+                                    self.chase_dy >= round(540 * self._pitch_scale) - 9
+                                    and (near_body or (off_center <= 175.0 and level_y >= 300.0))
+                                )
+                            )
+                            and (lobster_warning(current) is None or misses >= 3)
+                            and not any(lobster_warning(d) is not None for d in detections or ())
+                        ):
+                            if self._peek_around_lobster(frame, lock, x):
+                                course.sidestepped = True
+                    elif was_close and not fleeing_side and misses == 1 and not self._held("primary_action"):
+                        # Tilt the camera slightly steeper on a single-frame close occlusion.
                         rem = round(420 * self._pitch_scale) - self.chase_dy
                         if rem >= 40:
                             lift_cam = min(round(100 * self._pitch_scale), rem)
@@ -1268,19 +1644,18 @@ class _BeachRun:
                             moved_big = True
                             last_cam_turn_deg = 0.0
                             last_cam_pitch_dy = int(lift_cam)
-                    elif should_turn_back:
-                        self._walk()
-                        turn_dir = (
-                            (1.0 if kvx > 35.0 else (-1.0 if kvx < -35.0 else escape_dir))
-                            or (1.0 if current.center[0] >= PLAYER_SCREEN_CENTER[0] else -1.0)
-                        )
-                        chase_turn = round(turn_dir * 28.0 * self._yaw_scale)
+                    elif should_turn_back or search_turn:
+                        if not running:
+                            self._walk()
+                        chase_turn = round(search_dir * (search_turn or 10.0) * self._yaw_scale)
+                        swept_deg += search_dir * chase_turn / self._yaw_scale
                         lift_cam = 0
                         if misses <= 2 and current.center[1] >= 310.0:
                             rem = round(540 * self._pitch_scale) - self.chase_dy
                             if rem > 0:
                                 lift_cam = min(round(_NEAR_STEP * self._pitch_scale), rem)
                         self._camera(chase_turn, lift_cam)
+                        course.sweep_dx += chase_turn
                         self.chase_dy += lift_cam
                         expected = project_oblique_shift(
                             chase_turn / self._yaw_scale, lift_cam, vertical_scale=self.rt.capture_vertical_scale,
@@ -1288,43 +1663,58 @@ class _BeachRun:
                         moved_big = True
                         last_cam_turn_deg = float(chase_turn) / self._yaw_scale
                         last_cam_pitch_dy = int(lift_cam)
-                    if misses >= 3 and detections and not self._held("primary_action"):
-                        # When a CLOSE target was just occluded/passed over, finish the look-back search
-                        # (misses 2..5) BEFORE letting a distant same-tier crab steal focus!
-                        cur_tier = get_species_strategy(current.class_id).priority_tier
+                    if misses >= 3 and not search_turn and not searching and detections and not self._held("primary_action"):
+                        # Keep the current tier during occlusion.
+                        cur_tier = strategy.priority_tier
                         candidates = [
                             d
                             for d in detections
                             if self._passes_acquisition_gate(d)
+                            and get_species_strategy(d.class_id).priority_tier == cur_tier
                             and (
                                 not was_close
                                 or misses >= 6
-                                or get_species_strategy(d.class_id).priority_tier < cur_tier
                                 or math.dist(d.center, current.center) <= 260.0
                             )
                         ]
                         alt = select_priority_target(candidates)
                         if alt is not None:
                             current, misses = alt, 0
+                            self._target_deadline = task_time.monotonic() + _TARGET_TIMEOUT
+                            course = ChaseHeading()
+                            self._last_approach_target = alt
                             close = False
                             kf.reset(*alt.center)
-                            preempt_guard.reset()
                             expected = (0.0, 0.0)
                 else:
-                    kf.update(
-                        *match.center,
-                        cam_turn_deg=last_cam_turn_deg,
-                        cam_pitch_dy=last_cam_pitch_dy,
-                    )
+                    if misses >= 4:
+                        # A re-lock after a multi-angle sweep is a new position, not a burst of target speed.
+                        kf.reset(*match.center)
+                        last_angle = escape_dir = 0.0
+                        self.rt.log(f"换角度搜索后已重新匹配目标，连续丢失 {misses} 帧。", detail=True)
+                    else:
+                        kf.update(
+                            *match.center,
+                            cam_turn_deg=last_cam_turn_deg,
+                            cam_pitch_dy=last_cam_pitch_dy,
+                        )
                     last_cam_turn_deg = 0.0
                     last_cam_pitch_dy = 0
                     if abs(kf.vel[0]) >= 45.0:
                         escape_dir = 1.0 if kf.vel[0] > 0 else -1.0
                     self.matched += 1
                     current, misses = match, 0
+                    self._last_approach_target = match
                     expected = (0.0, 0.0)
             self._walk()
-            self.rt.log("赶海接近超时，恢复巡逻。")
+            self._skipped_target = current
+            self._skip_pitch = self.chase_dy
+            self._skip_yaw = self.heading.total_yaw_deg
+            self._skip_until = task_time.monotonic() + _TARGET_RETRY_DELAY
+            self._last_approach_target = current
+            self.prompt_used = True
+            self.prompt_retry_at = self._skip_until
+            self.rt.log("同一目标追捕已满 2 分钟，结束本次追捕并恢复巡逻。")
             return None
         finally:
             self.chase_frames += approach_frames
@@ -1335,6 +1725,7 @@ class _BeachRun:
         deadline = started + _CONFIRM_TIMEOUT
         self._last_confirm_radiant = False
         self._last_confirm_new = False
+        self._last_approach_target: BeachDetection | None = None
         stale = _toast_species(self.rt, before)
         unreadable = not stale and score_catch_toast_frame(before) > 0
         clear = 0
@@ -1408,25 +1799,33 @@ class _BeachRun:
                 break
             frame = self._frame()
 
-    def _pursue(self, target: BeachDetection | None, frame: Frame, *, prompt: bool | None = None) -> None:
+    def _pursue(
+        self, target: BeachDetection | None, frame: Frame, *, prompt: bool | None = None, resume_patrol: bool = False,
+    ) -> None:
         name = None
         before = None
         cur_target = target
+        final_target = target
         cur_frame = frame
         cur_prompt = prompt
-        with self._recovery():
+        with self._recovery(resume_patrol=resume_patrol):
             for attempt in range(_MAX_RECHASES + 1):
-                before = self._approach(cur_target, cur_frame, prompt=cur_prompt)
-                self._walk()
+                self._last_approach_target = cur_target
+                before = self._approach(cur_target, cur_frame, prompt=cur_prompt, retry=attempt > 0)
+                final_target = self._last_approach_target if self._last_approach_target is not None else cur_target
+                if not (resume_patrol and self._running_search_exit):
+                    self._walk()
                 if before is not None:
                     self.rt.log("已按黄色提示使用赶海钳，等待收获。", detail=True)
-                elif self._held("primary_action") or (cur_target is not None and cur_target.class_id == LANGOUSTINE_FRONT):
+                elif final_target is not None and final_target is self._skipped_target:
+                    self._last_approach_target = None
+                elif self._held("primary_action") or (final_target is not None and lobster_warning(final_target) is not None):
                     self.prompt_used = True
                     self.prompt_retry_at = math.inf
                 allow_rechase = (
                     before is not None
                     and attempt < _MAX_RECHASES
-                    and (cur_target is None or get_species_strategy(cur_target.class_id).allow_rechase)
+                    and (final_target is None or get_species_strategy(final_target.class_id).allow_rechase)
                 )
                 try:
                     name = self._confirm(before, allow_rechase=allow_rechase) if before is not None else None
@@ -1439,12 +1838,11 @@ class _BeachRun:
             if name is None and self.options.debug:
                 self.rt.diagnostic(
                     "beachcombing", "目标丢失或未确认收获", image=before if before is not None else cur_frame,
-                    details={"class_id": cur_target.class_id if cur_target is not None else None},
+                    details={"class_id": final_target.class_id if final_target is not None else None},
                 )
         now = task_time.monotonic()
         if name is not None:
             self.catches += 1
-            self.last_catch = now
             if self._harvest_stats is not None:
                 if self._harvest_stats.account_key == "default":
                     self._harvest_stats.try_detect_account(self.rt, frame=before if before is not None else cur_frame)
@@ -1470,48 +1868,110 @@ class _BeachRun:
             self.prompt_retry_at = 0.0
             self._need_post_catch_sweep = True
         else:
-            self.cooldown = now + 0.35
+            self.cooldown = 0.0 if self._running_search_exit else now + 0.35
             self._sibling_hint_dir = 0.0
             self._need_post_catch_sweep = False
-            if before is not None and (cur_target is None or get_species_strategy(cur_target.class_id).allow_rechase):
+            if before is not None and (final_target is None or get_species_strategy(final_target.class_id).allow_rechase):
                 self.prompt_retry_at = self.cooldown
         self.heading.arm_post_chase_check()
 
-    def _initial_look(self, seg_mask: Frame | None = None) -> None:
-        """Scan in place for shoreline; after a full 360° scan, step ONLY toward ocean or clear beach sand."""
-        water_score = score_coastal_water_view(seg_mask, ocean_mask=self.last_ocean_mask)
-        if water_score > self._scan_best_water:
-            self._scan_best_water = water_score
-            self._scan_best_step = self.initial_looks
-        if self.initial_looks >= _MAX_INITIAL_LOOKS:
-            # Full 360° scan finished with no locked shoreline -> turn toward the direction with most
-            # real ocean, and ONLY walk forward toward ocean or clear sand (NEVER into inland grass/trees!).
-            turn_sign = 1 if self.patrol_dir == "ccw" else -1
-            if self._scan_best_water >= 80:
-                back_steps = max(0, self.initial_looks - self._scan_best_step) % _MAX_INITIAL_LOOKS
-                if back_steps > _MAX_INITIAL_LOOKS // 2:
-                    steps = _MAX_INITIAL_LOOKS - back_steps
-                    rot = turn_sign
-                else:
-                    steps = back_steps
-                    rot = -turn_sign
-                for _ in range(steps):
-                    self._camera(rot * round(_INITIAL_LOOK_DEG * self._yaw_scale), in_patrol=True)
-                    self.rt.sleep(0.04)
-                self.rt.log("环顾一圈未贴到水线，朝向海域短步移动重新寻岸。", detail=True)
-                self._hold_guarded("forward", 1.0)
-            elif is_forward_ground_beach(seg_mask, ocean_mask=self.last_ocean_mask):
-                self.rt.log("环顾一圈未见深海，沿前方开阔沙滩短步寻岸。", detail=True)
-                self._hold_guarded("forward", 0.9)
-            self.initial_looks = 0
-            self._scan_best_water = 0
-            self._scan_best_step = 0
+    def _reset_scan(self) -> None:
+        self.initial_looks = 0
+        self._scan_best = None
+
+    def _retreat_from_seagrass(self, frame: Frame, seg: Frame) -> None:
+        """Stop before reef steering. Move away from open water once if the rear lane is clear."""
+        self._walk()
+        self._sync_sprint(frame, want=False, mode="recovery")
+        self.reef_orbiter.reset(task_time.monotonic(), apply_cooldown=True)
+        self.path_memory.reset_reference()
+        rear = seg[151:178, 132:188]
+        rock_behind = any(r.box[0] < 752 and r.box[2] > 528 and r.box[3] >= 565 for r in self.reefs)
+        if rock_behind or np.mean(rear == SEG_SHALLOW_SHOAL) < 0.75 or np.any(rear == SEG_DEEP_OCEAN):
+            self.rt.log("海草坡后方没有安全退路，停步找沙滩。", detail=True)
             return
+        self.rt.log("海草坡前方是深海，停步后向后退一步找沙滩。")
+        self._hold_guarded("backward", 0.32)
+        self._need_fresh_after = wall_time.monotonic()
+
+    def _initial_look(
+        self, seg_mask: Frame | None = None, frame: Frame | None = None, *, pier_mask: Frame | None = None,
+        sand_only: bool = False,
+    ) -> bool:
+        """Take 12 evenly spaced views. A lateral beach patch needs its own yaw correction."""
+        self._walk()
+        if self.initial_looks >= _MAX_INITIAL_LOOKS:
+            best = self._scan_best
+            self._reset_scan()
+            if best is not None and self._probe_shore(best, sand_only=sand_only):
+                return True
+            # Keep looking at live frames without opening the map or starting another
+            # full turn right away. A valid beach route can resume on the very next frame.
+            self._scan_retry_at = task_time.monotonic() + _SCAN_RETRY_S
+            self._next_ipc_sync = 0.0
+            self.last_seg_mask = self.last_ocean_mask = self.reef_frame = None
+            self.reefs.clear()
+            self.path_memory.reset_reference()
+            self.rt.log("未找到安全的沙滩路线，停步观察，发现可走的沙滩后继续巡逻。", detail=True)
+            return False
+
         if self.initial_looks == 0:
-            self.rt.log("前方未见清晰沙边或海岸线，原地平滑转镜寻找岸边。")
-        turn_sign = 1 if self.patrol_dir == "ccw" else -1
-        self._camera(turn_sign * round(_INITIAL_LOOK_DEG * self._yaw_scale), in_patrol=True)
+            if task_time.monotonic() < self._scan_retry_at:
+                return False
+            self.rt.log("海草坡附近寻找可走的沙滩。" if sand_only else "前方未见可通行的海岸线，原地环视寻找海面和沙滩。")
+            if frame is not None:
+                self._sync_sprint(frame, want=False, mode="recovery")
+        step_deg = _INITIAL_LOOK_DEG if self.patrol_dir == "ccw" else -_INITIAL_LOOK_DEG
+        hint = shore_recovery_hint(
+            seg_mask, frame, ocean_mask=self.last_ocean_mask, pier_mask=pier_mask, sand_only=sand_only,
+        )
+        if hint is not None and (self._scan_best is None or hint.score > self._scan_best.score):
+            # The scan ends facing its starting direction. Store the shortest turn from there.
+            yaw = (self.initial_looks * step_deg + hint.yaw_deg + 180.0) % 360.0 - 180.0
+            self._scan_best = ShoreHint(hint.score, yaw, hint.kind)
+        self._camera(round(step_deg * self._yaw_scale))
         self.initial_looks += 1
+        return False
+
+    def _probe_shore(self, best: ShoreHint, *, sand_only: bool = False) -> bool:
+        """Recheck the selected view before each unsprinted step, including when starting on grass."""
+        dx = round(best.yaw_deg * self._yaw_scale)
+        while dx:
+            turn = max(-240, min(240, dx))
+            self._camera(turn)
+            dx -= turn
+            self.rt.sleep(0.06)
+        self.rt.log(f"环视发现{best.kind}，回转 {best.yaw_deg:+.0f}° 后检查前方地面。", detail=True)
+        for attempt in range(3):
+            frame = self._frame()
+            if self._blocked(frame):
+                raise _Abort("检测到地图、对话或弹窗遮挡，已停止赶海。")
+            pier = self._coastal_masks(frame)
+            if is_pier_blocking_oblique(pier)[0]:
+                return False
+            seg = self._segment(frame)
+            if seg is None or faces_seagrass_edge(seg):
+                return False
+            if is_beach_underfoot(seg):
+                plan = plan_sand_edge_route(
+                    seg, patrol_dir=self.patrol_dir, ocean_mask=self.last_ocean_mask, pier_mask=pier,
+                )
+                if plan is not None and (not sand_only or plan.mode in ("sand_edge", "dry_sand")):
+                    if not plan.forward_clear or plan.pier_wall_ahead:
+                        return False
+                    self.rt.log("已重新找到海岸线，恢复巡航。", detail=True)
+                    return True
+            if attempt == 2:
+                break
+            hint = shore_recovery_hint(seg, frame, ocean_mask=self.last_ocean_mask, pier_mask=pier, sand_only=sand_only)
+            if hint is None or abs(hint.yaw_deg) > 18.0:
+                return False
+            if sand_only and np.mean(seg[85:138, 110:210] == SEG_DEEP_OCEAN) >= 0.15:
+                return False
+            self._sync_sprint(frame, want=False, mode="recovery")
+            self._hold_guarded("forward", 0.32)
+            self.rt.sleep(0.06)
+        return False
 
     def _shore_step(self, seg_mask: Frame) -> bool:
         """One short sidestep toward the beach sand side when blocked/stalled."""
@@ -1531,13 +1991,24 @@ class _BeachRun:
             self._walk()
         return True
 
-    def _hold_guarded(self, direction: str, duration_s: float) -> None:
-        self._walk(direction)
+    def _hold_guarded(self, direction: str, duration_s: float, *, detour: bool = False) -> bool:
         end_at = task_time.monotonic() + max(0.05, float(duration_s))
+        next_check = 0.0
         try:
             while task_time.monotonic() < end_at:
                 self._guard()
+                if detour and task_time.monotonic() >= next_check:
+                    frame = self._frame(fast=True)
+                    if self._blocked(frame):
+                        raise _Abort("检测到地图、对话或弹窗遮挡，已停止赶海。")
+                    if not detour_ground_clear(self._segment(frame), direction):
+                        self.rt.log("脱困方向已离开沙滩，停止绕行。", detail=True)
+                        return False
+                    self._sync_sprint(frame, want=False, mode="detour")
+                    next_check = task_time.monotonic() + 0.12
+                self._walk(direction)
                 self.rt.sleep(min(0.08, max(0.01, end_at - task_time.monotonic())))
+            return True
         finally:
             self._walk()
 
@@ -1552,11 +2023,13 @@ class _BeachRun:
             detail=True,
         )
         self._walk()
-        self._hold_guarded("backward", plan.back_s)
+        if not self._hold_guarded("backward", plan.back_s, detour=True):
+            return
         if plan.tap_jump:
             self._tap_binding(_SPACE_BINDING, hold_s=0.04)
             self.rt.sleep(0.10)
-        self._hold_guarded(plan.side_dir, plan.side_s)
+        if not self._hold_guarded(plan.side_dir, plan.side_s, detour=True):
+            return
         self._camera(round(plan.reaim_deg * self._yaw_scale), in_patrol=True)
         self.rt.sleep(0.08)
 
@@ -1565,30 +2038,24 @@ class _BeachRun:
         turn_sign = -1 if self.patrol_dir == "ccw" else 1
         self.rt.log(f"当前朝向与锁定巡航方向（{self.heading.direction_label}）相反，闭环回转继续环岛。", detail=True)
         self._walk()
-        for step in range(6):
-            self._camera(turn_sign * round(30.0 * self._yaw_scale), in_patrol=True)
-            self.rt.sleep(0.06)
-            if step >= 2:
+        for step in range(12):
+            self._camera(turn_sign * round(15.0 * self._yaw_scale), in_patrol=True)
+            self.rt.sleep(0.08)
+            if step >= 3:
                 chk_frame = self._frame(fast=True)
                 chk_seg = self._segment(chk_frame)
-                chk_ocean: Frame | None = None
-                if self.pier_segmenter is not None and self.pier_segmenter.ready:
-                    c_res = self.pier_segmenter.segment(chk_frame)
-                    self._guard()
-                    chk_ocean = c_res.ocean_mask if c_res is not None else None
-                    self.last_ocean_mask = chk_ocean
-                if chk_seg is not None and infer_patrol_dir(chk_seg, ocean_mask=chk_ocean) == self.patrol_dir:
+                self._coastal_masks(chk_frame)
+                if chk_seg is not None and infer_patrol_dir(
+                    chk_seg, ocean_mask=self.last_ocean_mask, strict=True,
+                ) == self.patrol_dir:
                     return
 
     def _post_catch_sweep(self) -> tuple[BeachDetection | None, Frame]:
-        """Fast ~0.35s 250° glance around the catch spot to chain paired/clustered crabs back-to-back."""
+        """Glance only toward a previously detected neighbour. Avoid a full sweep after every catch."""
         self._walk()
         pref = self._sibling_hint_dir
-        if pref == 0.0:
-            pref = 1.0 if self.patrol_dir == "ccw" else -1.0
         self._sibling_hint_dir = 0.0
-        # Glance preferred side (+45°, +90°), then opposite side (-45°, -90°); return cleanly to 0° if empty.
-        steps_deg = (45.0 * pref, 45.0 * pref, -135.0 * pref, -45.0 * pref)
+        steps_deg = (18.0 * pref,) if pref else ()
         net_deg = 0.0
         last_frame: Frame | None = None
         for step_deg in steps_deg:
@@ -1609,6 +2076,7 @@ class _BeachRun:
         if abs(net_deg) >= 1.0:
             self._camera(round(-net_deg * self._yaw_scale), in_patrol=False)
             self.rt.sleep(0.04)
+            return (None, self._frame(fast=True))
         return (None, last_frame if last_frame is not None else self._frame(fast=True))
 
     def _record_path_step(self, now: float, *, phase: str = "patrol") -> None:
@@ -1632,13 +2100,14 @@ class _BeachRun:
         if rejoin is not None and abs(rejoin) >= 8.0:
             self._camera(round(rejoin * self._yaw_scale), in_patrol=True)
             self.rt.sleep(0.06)
-        self._hold_guarded(sand_side, 0.85)
-        self._record_path_step(task_time.monotonic(), phase="detour")
-        self._hold_guarded("forward", 1.55)
+        if self._hold_guarded(sand_side, 0.85, detour=True):
+            self._record_path_step(task_time.monotonic(), phase="detour")
+            self._hold_guarded("forward", 1.55, detour=True)
         self._record_path_step(task_time.monotonic(), phase="detour")
         self.path_memory.mark_loop_escape(task_time.monotonic())
 
     def _patrol(self) -> None:
+        self._reset_scan()
         progress = StaticStallDetector()
         steering = PatrolSteering()
         settled_at = 0.0
@@ -1647,25 +2116,40 @@ class _BeachRun:
         pier_ahead = False
         pier_bypass_since: float | None = None
         pier_clear_streak = 0
+        pier_clear_walk_s = 0.0
+        pier_last_tick = 0.0
         pier_bypass_cooldown_until = 0.0
         no_fwd_ticks = 0
+        missing_ticks = stable_ticks = 0
         recent_reefs_at = -999.0
         last_reef_stamp_at = -999.0
+        seeking_sand = False
         while self.catches < self.options.max_catches:
             patrol_tick += 1
             frame = self._frame(fast=True)
             if self._blocked(frame):
                 self._walk()
                 raise _Abort("检测到地图、对话或弹窗遮挡，已停止赶海。")
-            prompt = self._prompt(frame, fast=True)
+            previous = self._last_approach_target
+            recheck_pose = previous is not None and lobster_warning(previous) is not None
+            dets = self._detect(frame, locked=previous if recheck_pose else None) if pier_bypass_since is None else []
+            target = select_priority_target(dets)
+            spotted_lobster = target is not None and get_species_strategy(target.class_id).cautious
+            if spotted_lobster:
+                # Brake and hold on the detection frame, before OCR, path bookkeeping and prompt matching.
+                self._begin_sneak(frame)
+            prompt = not spotted_lobster and self._prompt(frame, fast=True)
             if prompt:
                 self._walk()
             self._status(frame)
             now = task_time.monotonic()
             self._record_path_step(now, phase="detour" if pier_bypass_since is not None else "patrol")
-            if prompt or (now >= self.cooldown and not self.prompt_used):
-                dets = self._detect(frame)
-                target = select_priority_target(dets)
+            if pier_bypass_since is None and (spotted_lobster or recheck_pose or prompt or (now >= self.cooldown and not self.prompt_used)):
+                if recheck_pose:
+                    # A fresh animal may unblock the prompt after losing a warning pose.
+                    self._last_approach_target = None
+                    if target is not None and get_species_strategy(target.class_id).cautious:
+                        self.prompt_used = False
                 if target is not None:
                     self._need_post_catch_sweep = False
                     siblings = [d for d in dets if d is not target and math.dist(d.center, target.center) > 45.0]
@@ -1675,12 +2159,18 @@ class _BeachRun:
                             self._sibling_hint_dir = 1.0 if sib.center[0] >= PLAYER_SCREEN_CENTER[0] else -1.0
                 elif not prompt and self._need_post_catch_sweep:
                     self._need_post_catch_sweep = False
-                    target, frame = self._post_catch_sweep()
+                    if self._sibling_hint_dir:
+                        target, frame = self._post_catch_sweep()
+                    if target is not None:
+                        prompt = self._prompt(frame, fast=not get_species_strategy(target.class_id).cautious)
                 if target is not None or (prompt and self.options.target_mode == "all"):
+                    self._reset_scan()
+                    no_fwd_ticks = 0
+                    missing_ticks = stable_ticks = 0
                     self.reef_orbiter.reset(now, apply_cooldown=False)
                     catches_before = self.catches
                     pursue_t0 = task_time.monotonic()
-                    self._pursue(target, frame, prompt=prompt)
+                    self._pursue(target, frame, prompt=prompt, resume_patrol=True)
                     self.reefs = []
                     self.reef_frame = None
                     # Only reset stall detector on a real catch or sustained chase (>= 2.5s),
@@ -1689,42 +2179,77 @@ class _BeachRun:
                         progress = StaticStallDetector()
                     steering = PatrolSteering()
                     cached_pier_mask = None
+                    self.last_ocean_mask = None
                     pier_ahead = False
-                    pier_bypass_since = None
-                    pier_clear_streak = 0
                     continue
 
-            # Closed-loop wooden-pier bypass mode using MaaPetit's built-in `coastal_seg.onnx`:
-            # walks cleanly past the pier on dry sand instead of oscillating with `_initial_look`!
-            if (
-                pier_bypass_since is not None
-                and self.pier_segmenter is not None
-                and self.pier_segmenter.ready
-                and self.patrol_dir in ("ccw", "cw")
-            ):
-                c_res = self.pier_segmenter.segment(frame)
-                self._guard()
-                p_mask = c_res.pier_mask if c_res is not None else None
+            raw_seg = self._segment(frame)
+            on_beach = raw_seg is not None and is_beach_underfoot(raw_seg)
+            if not seeking_sand and not self.initial_looks and raw_seg is not None and faces_seagrass_edge(raw_seg):
+                self._retreat_from_seagrass(frame, raw_seg)
+                progress.reset_samples()
+                steering = PatrolSteering()
+                pier_bypass_since = None
+                pier_ahead = False
+                cached_pier_mask = None
+                no_fwd_ticks = missing_ticks = stable_ticks = 0
+                seeking_sand = True
+                continue
+            if seeking_sand:
+                # Shallows alone (including a second view of the same grass) cannot end recovery.
+                pier = self._coastal_masks(frame)
+                if raw_seg is not None and on_beach and np.mean(raw_seg[100:163, 72:248] == SEG_BEACH_SAND) >= 0.10:
+                    route = plan_sand_edge_route(
+                        raw_seg, patrol_dir=self.patrol_dir, ocean_mask=self.last_ocean_mask, pier_mask=pier,
+                    )
+                    if (
+                        route is not None and route.mode in ("sand_edge", "dry_sand")
+                        and route.forward_clear and not route.pier_wall_ahead
+                    ):
+                        seeking_sand = False
+                        self._reset_scan()
+                        self.rt.log("已离开海草坡，沿沙滩继续巡逻。", detail=True)
+                        continue
+                if self._initial_look(raw_seg, frame, pier_mask=pier, sand_only=True):
+                    seeking_sand = False
+                self.rt.sleep(0.18)
+                continue
+            if pier_bypass_since is not None and self.patrol_dir in ("ccw", "cw"):
+                p_mask = self._coastal_masks(frame)
                 blocking, p_obs = is_pier_blocking_oblique(p_mask)
-                pier_clear_streak = 0 if blocking else (pier_clear_streak + 1)
+                ground_clear = p_mask is not None and detour_ground_clear(
+                    raw_seg, ocean_mask=self.last_ocean_mask, pier_mask=p_mask,
+                )
+                if blocking or not ground_clear:
+                    pier_clear_streak = 0
+                    pier_clear_walk_s = 0.0
+                else:
+                    if pier_clear_streak and self._held("forward"):
+                        pier_clear_walk_s += min(0.25, now - pier_last_tick)
+                    pier_clear_streak += 1
+                pier_last_tick = now
                 step = compute_pier_bypass_step(
                     p_obs,
                     self.patrol_dir,
                     elapsed_s=now - pier_bypass_since,
                     clear_streak=pier_clear_streak,
-                    rejoin_yaw_deg=self.path_memory.detour_rejoin_yaw_deg(),
+                    clear_walk_s=pier_clear_walk_s,
+                    ground_clear=ground_clear,
+                    side_clear=pier_sand_flank(raw_seg, p_mask, self.patrol_dir),
+                    back_clear=detour_ground_clear(raw_seg, "backward", pier_mask=p_mask),
                 )
+                self._walk(*step.walk_keys)
+                self._sync_sprint(frame, want=False, mode="detour")
                 if step.yaw_deg != 0.0:
                     self._camera(round(step.yaw_deg * self._yaw_scale), in_patrol=True)
                 else:
                     self._need_fresh_after = 0.0
                 if not step.active:
-                    self._walk()
                     pier_bypass_since = None
                     pier_clear_streak = 0
                     pier_ahead = False
                     cached_pier_mask = None
-                    pier_bypass_cooldown_until = now + 2.5
+                    pier_bypass_cooldown_until = now + (3.0 if step.cleared else 1.5)
                     self.path_memory.finish_detour(now, grace_s=3.0)
                     self.path_memory.mark_obstacle(
                         "pier",
@@ -1733,18 +2258,14 @@ class _BeachRun:
                     )
                     steering = PatrolSteering()
                     progress.reset_samples()
-                    self.rt.log("已从沙滩绕过木质码头，按路径记忆回正海岸朝向。", detail=True)
+                    message = "已沿干沙通过码头，保持原巡航方向。" if step.cleared else "码头侧方通道受阻，停步重新判断沙滩。"
+                    self.rt.log(message, detail=True)
                     self.rt.sleep(0.08)
                     continue
-                if step.walk_forward:
-                    self._walk("forward")
-                    self._sync_sprint(frame, want=True, mode="cruise")
-                else:
-                    self._walk()
-                self.rt.sleep(0.05 if not step.walk_forward else 0.02)
+                self.rt.sleep(0.05)
                 continue
 
-            seg_mask = self._segment(frame)
+            seg_mask = raw_seg
             if frame is self.reef_frame and self.reefs:
                 recent_reefs_at = now
             reef_boxes = (
@@ -1759,18 +2280,18 @@ class _BeachRun:
             if (
                 self.pier_segmenter is not None
                 and self.pier_segmenter.ready
-                and (patrol_tick == 1 or patrol_tick % 2 == 0)
+                and (cached_pier_mask is None or pier_ahead or patrol_tick % 2 == 0 or self.initial_looks or not on_beach)
             ):
-                c_res = self.pier_segmenter.segment(frame)
-                self._guard()
-                self.last_ocean_mask = c_res.ocean_mask if c_res is not None else None
-                cached_pier_mask = c_res.pier_mask if c_res is not None else None
-                pier_ahead, pier_obs = (
-                    is_pier_blocking_oblique(cached_pier_mask)
-                    if now >= pier_bypass_cooldown_until
-                    else (False, None)
-                )
-                if pier_ahead:
+                cached_pier_mask = self._coastal_masks(frame)
+                pier_ahead, pier_obs = is_pier_blocking_oblique(cached_pier_mask)
+                if pier_ahead and not self.initial_looks:
+                    self._walk()
+                    self._sync_sprint(frame, want=False, mode="detour")
+                    no_fwd_ticks = missing_ticks = stable_ticks = 0
+                    if now < pier_bypass_cooldown_until:
+                        # Never hand an occluding pier back to the ordinary pivot controller.
+                        self.rt.sleep(0.10)
+                        continue
                     self.pier_hits += 1
                     self.reef_orbiter.reset(now, apply_cooldown=False)
                     if self.patrol_dir is None and isinstance(pier_obs, PierDetected):
@@ -1778,19 +2299,17 @@ class _BeachRun:
                         inferred = "ccw" if pier_cx >= 640.0 else "cw"
                         if self.heading.lock(inferred):
                             self.rt.log(f"根据木质码头方位锁定巡航方向：{self.heading.direction_label}。")
-                    if self.patrol_dir in ("ccw", "cw"):
-                        if isinstance(pier_obs, PierDetected) and pier_obs.near_feet_px >= 12000:
-                            # Already touching the pier railing in water -> back out first, then bypass!
-                            progress.unstick_attempts = min(3, progress.unstick_attempts + 1)
-                            self._pier_flank_unstick(frame, progress.unstick_attempts)
-                            progress.reset_samples()
-                        pier_bypass_since = now
-                        pier_clear_streak = 0
+                    if self.patrol_dir in ("ccw", "cw") and (
+                        on_beach or pier_sand_flank(raw_seg, cached_pier_mask, self.patrol_dir)
+                    ):
                         self.path_memory.begin_detour()
-                        self.rt.log("内置码头检测发现前方木质码头，启动沿干沙闭环绕行。", detail=True)
+                        pier_bypass_since = task_time.monotonic()
+                        pier_clear_walk_s = 0.0
+                        pier_clear_streak = 0
+                        self.rt.log("检测到木码头，保持镜头方向，向干沙侧横移绕行。", detail=True)
                         continue
 
-            if seg_mask is not None:
+            if on_beach and seg_mask is not None:
                 seg_mask = heal_beach_seg_mask(
                     seg_mask,
                     frame,
@@ -1802,26 +2321,21 @@ class _BeachRun:
             # Continuous debounced anti-reversal check (sunset-aware): suppressed briefly right after
             # exiting a pier/reef detour so oblique exit frames never snap 180° back into the same obstacle!
             if (
-                not self.path_memory.detour_grace_active(now)
+                on_beach and not self.initial_looks and not pier_ahead
+                and not self.path_memory.detour_grace_active(now)
                 and self.heading.check_reversed(seg_mask, ocean_mask=self.last_ocean_mask, now=now)
             ):
-                self.path_memory.mark_obstacle(
-                    "reversal",
-                    commit_side="left" if self.patrol_dir == "ccw" else "right",
-                    now=now,
-                    ahead_dist=0.5,
-                )
-                if self.patrol_dir in ("ccw", "cw") and self.path_memory.is_loop_trapped(now):
-                    self._escape_obstacle_loop(now)
-                else:
-                    self._turnaround_to_loop_dir()
+                self._turnaround_to_loop_dir()
+                cached_pier_mask = None
+                self.path_memory.reset_reference()
+                no_fwd_ticks = missing_ticks = stable_ticks = 0
                 progress.reset_samples()
                 steering = PatrolSteering()
                 continue
 
             # Proactive hard reef collision-avoidance backed by `CoastalPathMemory`:
             # commits consistently to the sand side, caps yaw so we never flip CW<->CCW, and escapes loops!
-            if not pier_ahead and reef_boxes and self.initial_looks == 0:
+            if on_beach and not pier_ahead and reef_boxes and self.initial_looks == 0:
                 forced_side = self.path_memory.committed_side_near(now, kind="reef")
                 avoid = compute_reef_avoidance(
                     reef_boxes,
@@ -1858,7 +2372,7 @@ class _BeachRun:
 
             # Coastal reef perimeter orbiting ONLY on freshly detected reefs (never stale post-catch reefs!).
             if (
-                not pier_ahead
+                on_beach and not self.initial_looks and not pier_ahead
                 and not self.reef_orbiter.active
                 and frame is self.reef_frame
                 and self.reefs
@@ -1866,7 +2380,7 @@ class _BeachRun:
             ):
                 if self.reef_orbiter.maybe_start(self.reefs, seg_mask, self.patrol_dir, now):
                     self.rt.log("发现近岸礁石，环绕侧探检查隐蔽龙虾/海螯虾。", detail=True)
-            if self.reef_orbiter.active:
+            if self.reef_orbiter.active and on_beach and not self.initial_looks:
                 cmd = self.reef_orbiter.step(self.reefs, seg_mask, now)
                 if cmd.yaw_deg != 0.0:
                     self._camera(round(cmd.yaw_deg * self._yaw_scale), in_patrol=True)
@@ -1889,32 +2403,44 @@ class _BeachRun:
                     ocean_mask=self.last_ocean_mask,
                     pier_ahead=pier_ahead,
                 )
-                if seg_mask is not None
+                if on_beach and seg_mask is not None
                 else None
             )
-            if plan is None:
+            bearing = plan.bearing_deg if plan is not None else 0.0
+            if plan is not None and reef_boxes and not plan.pier_wall_ahead:
+                sand_pref = -1.0 if plan.patrol_dir == "ccw" else 1.0
+                bearing = max(
+                    -58.0,
+                    min(58.0, bearing + reef_apf_avoidance_deg(reef_boxes, feet_y=540.0, preferred_side=sand_pref)),
+                )
+            pivot = plan is None or not plan.forward_clear or abs(bearing) > 52.0
+            if plan is None or (pivot and (self.initial_looks or no_fwd_ticks >= 7)):
                 self._walk()
+                stable_ticks = 0
+                missing_ticks += 1
+                if not self.initial_looks and missing_ticks < 4:
+                    self.rt.sleep(0.07)
+                    continue
                 no_fwd_ticks = 0
-                self._initial_look(seg_mask)
+                self.reef_orbiter.reset(now, apply_cooldown=False)
+                self._initial_look(raw_seg, frame, pier_mask=cached_pier_mask)
+                if not self.initial_looks:
+                    cached_pier_mask = None
+                    missing_ticks = 0
                 progress.reset_samples()
                 steering = PatrolSteering()
                 self.rt.sleep(0.18)
                 continue
 
+            missing_ticks = 0
+            if self.initial_looks:
+                stable_ticks += 1
+                if stable_ticks < 3:
+                    self.rt.sleep(0.07)
+                    continue
             if self.heading.lock(plan.patrol_dir):
                 self.rt.log(f"已锁定贴沙边巡航方向：{self.heading.direction_label}。")
-            self.initial_looks = 0
-            self._scan_best_water = 0
-            self._scan_best_step = 0
-
-            bearing = plan.bearing_deg
-            if reef_boxes and not plan.pier_wall_ahead:
-                sand_pref = -1.0 if self.patrol_dir == "ccw" else 1.0
-                bearing = max(
-                    -58.0,
-                    min(58.0, bearing + reef_apf_avoidance_deg(reef_boxes, feet_y=540.0, preferred_side=sand_pref)),
-                )
-            pivot = (not plan.forward_clear) or abs(bearing) > 52.0
+            self._reset_scan()
 
             if not self._held("forward"):
                 settled_at = now + 0.45
@@ -1939,29 +2465,24 @@ class _BeachRun:
             if pivot:
                 self._walk()
                 no_fwd_ticks += 1
-                if no_fwd_ticks >= 8 and self.patrol_dir in ("ccw", "cw"):
-                    sea_sign = 1 if self.patrol_dir == "ccw" else -1
-                    self._camera(sea_sign * round(26.0 * self._yaw_scale), in_patrol=True)
-                    if not plan.pier_wall_ahead and is_forward_ground_beach(seg_mask, ocean_mask=self.last_ocean_mask):
-                        self.rt.log("原地转镜停滞，向海侧短步前移破局。", detail=True)
-                        self._hold_guarded("forward", 0.85)
-                    else:
-                        self.rt.log("原地转镜停滞且前方为草地/障碍，仅向海侧转镜不前进。", detail=True)
-                    no_fwd_ticks = 0
-                    progress.reset_samples()
-                    steering = PatrolSteering()
-                    continue
             else:
                 no_fwd_ticks = 0
-                # Synchronized patrol WASD + camera yaw: use 45° diagonal (`W+A`/`W+D`) on sharp curves!
-                patrol_keys = quantize_wasd_8way(bearing) if abs(bearing) >= 26.0 else ("forward",)
+                if plan.camera_deg is not None:
+                    # Let the pier fall behind before correcting toward the water again.
+                    strafe = plan.strafe
+                    if strafe == plan.ocean_side and (plan.on_shallows or now < pier_bypass_cooldown_until):
+                        strafe = None
+                    patrol_keys = ("forward", strafe) if strafe else ("forward",)
+                else:
+                    patrol_keys = quantize_wasd_8way(bearing) if abs(bearing) >= 26.0 else ("forward",)
                 if "backward" in patrol_keys:
                     patrol_keys = ("forward",)
                 self._walk(*patrol_keys)
-                self._sync_sprint(frame, want=True, mode="cruise")
-                if plan.mode in ("sand_edge", "shoal_drift") and abs(bearing) <= 24.0:
+                self._sync_sprint(frame, want=plan.sprint_clear, mode="cruise" if plan.sprint_clear else "align")
+                if plan.mode == "sand_edge" and abs(bearing) <= 24.0:
                     self.path_memory.record_cruising_heading()
-            yaw = steering.yaw(bearing, self._yaw_scale, pivot=pivot)
+            view = bearing if plan.camera_deg is None or pivot else plan.camera_deg
+            yaw = steering.yaw(view, self._yaw_scale, pivot=pivot)
             if yaw:
                 self._camera(yaw, in_patrol=True)
             else:
@@ -1980,10 +2501,14 @@ class _BeachRun:
         """Auto-equip beachcombing tongs via the Tab radial wheel (9 o'clock) before patrolling."""
         if not self.tongs_equip.tongs_action_ready:
             return True
-        return ensure_tongs_equipped(self.rt, self.adapter, self.hud, self.tongs_equip)
+        frame = self._frame()
+        if is_map_overlay_frame(frame):
+            raise _Abort("地图遮挡游戏画面，已停止赶海。")
+        return ensure_tongs_equipped(self.rt, self.adapter, self.hud, self.tongs_equip, frame=frame)
 
     def run(self) -> bool:
         if not self.tongs.ready:
+            self._fast_grabber.close()
             self.rt.log("缺少黄色赶海钳提示模板，无法启动赶海。")
             return False
         self.rt.log(f"开始沿岸赶海，目标 {self.options.max_catches} 次。自动检查并切换赶海钳。")
@@ -2000,7 +2525,6 @@ class _BeachRun:
         stop_reason = ""
         try:
             while self.catches < self.options.max_catches:
-                self._check_timeout()
                 self.generation = self.adapter.generation
                 try:
                     if not self._ensure_tongs():

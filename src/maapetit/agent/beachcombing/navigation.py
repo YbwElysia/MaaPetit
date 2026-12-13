@@ -38,13 +38,16 @@ class BeachRoute:
 
     patrol_dir: str       # "ccw" (sand left / sea right) | "cw" (sea left / sand right)
     ocean_side: str       # "right" for ccw, "left" for cw
-    mode: str             # "sand_edge" | "deep_edge" | "shoal_drift"
+    mode: str             # "sand_edge" | "dry_sand" | "deep_edge" | "shoal_drift"
     bearing_deg: float    # +deg turns right, -deg turns left
     forward_clear: bool
     sprint_clear: bool
     on_shallows: bool
     gap_ahead: bool
     pier_wall_ahead: bool = False
+    # Keep the view parallel to the sand strip. Correct lateral error with A/D, not camera yaw.
+    camera_deg: float | None = None
+    strafe: str | None = None
 
 
 def patrol_dir_to_ocean_side(patrol_dir: str) -> str:
@@ -372,6 +375,61 @@ def is_forward_ground_beach(seg_mask: Frame | None, *, ocean_mask: Frame | None 
     return float(np.mean(walkable)) >= 0.35
 
 
+def faces_seagrass_edge(m: Frame) -> bool:
+    """Reject a sandless slope facing open water even when the model calls the grass shoal.
+
+    Require deep water on BOTH sides of the avatar ahead. A shore-parallel route
+    with deep water on only one side, or a wide shallow bay, remains usable.
+    """
+    if m.shape != (_SEG_H, _SEG_W):
+        return False
+    if np.count_nonzero(m[82:180, 64:256] == SEG_BEACH_SAND) >= 420:
+        return False
+    return bool(
+        np.mean(m[84:115, 90:140] == SEG_DEEP_OCEAN) >= 0.55
+        and np.mean(m[84:115, 180:230] == SEG_DEEP_OCEAN) >= 0.55
+        and np.mean(m[134:168, 112:208] == SEG_SHALLOW_SHOAL) >= 0.35
+    )
+
+
+def is_beach_underfoot(m: Frame) -> bool:
+    """Check both sides of the boots and the strip immediately below them on the 320×192 grid."""
+    feet = m[133:157, 119:201]
+    return bool(
+        feet.size and np.mean((feet == SEG_BEACH_SAND) | (feet == SEG_SHALLOW_SHOAL)) >= 0.35
+        and not faces_seagrass_edge(m)
+    )
+
+
+def detour_ground_clear(
+    seg_mask: Frame | None,
+    direction: str = "forward",
+    *,
+    ocean_mask: Frame | None = None,
+    pier_mask: Frame | None = None,
+) -> bool:
+    """Require beach at the feet AND in the intended lane, even when the pier just left the frame."""
+    if seg_mask is None or seg_mask.ndim != 2 or not seg_mask.size:
+        return False
+    m = seg_mask if seg_mask.shape == (_SEG_H, _SEG_W) else cv2.resize(
+        seg_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST,
+    )
+    if pier_mask is not None and pier_mask.size:
+        m = m.copy()
+        m[cv2.resize(pier_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST) > 0] = SEG_OTHER
+    if not is_beach_underfoot(m):
+        return False
+    if direction == "forward":
+        return is_forward_ground_beach(m, ocean_mask=ocean_mask)
+    if direction == "backward":
+        lane = m[150:178, 132:188]
+    elif direction == "left":
+        lane = m[116:154, 90:136]
+    else:
+        lane = m[116:154, 184:230]
+    return bool(np.mean((lane == SEG_BEACH_SAND) | (lane == SEG_SHALLOW_SHOAL)) >= 0.50)
+
+
 def score_coastal_water_view(seg_mask: Frame | None, *, ocean_mask: Frame | None = None) -> int:
     """Score how much real ocean/shoal is visible in a patrol frame (ignoring dusk inland grass)."""
     if seg_mask is None or seg_mask.ndim != 2 or seg_mask.size == 0:
@@ -390,6 +448,67 @@ def score_coastal_water_view(seg_mask: Frame | None, *, ocean_mask: Frame | None
     return deep_px * 4 + shoal_px
 
 
+@dataclass(frozen=True)
+class ShoreHint:
+    score: float
+    yaw_deg: float
+    kind: str
+
+
+def shore_recovery_hint(
+    seg_mask: Frame | None,
+    frame: Frame | None,
+    *,
+    ocean_mask: Frame | None = None,
+    pier_mask: Frame | None = None,
+    sand_only: bool = False,
+) -> ShoreHint | None:
+    """Find a direction to recheck from inland. Use raw labels so healed cliff faces don't win the scan."""
+    if seg_mask is None or seg_mask.ndim != 2 or not seg_mask.size:
+        return None
+    m = seg_mask if seg_mask.shape == (_SEG_H, _SEG_W) else cv2.resize(
+        seg_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST,
+    )
+    valid = _ground_valid_mask(*m.shape)
+    deep = (m == SEG_DEEP_OCEAN) | _extract_coastal_ocean_seg(m, valid, ocean_mask)
+    if faces_seagrass_edge(m) or np.mean(deep[118:155, 116:204]) > 0.30:
+        return None
+    valid[140:, :] = False
+    valid[72:, 138:182] = False
+    if pier_mask is not None and pier_mask.size:
+        valid &= cv2.resize(pier_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST) == 0
+
+    # Weak sunset colour evidence can steer a short probe only. Never relabel ground for sprint or pursuit.
+    sand = (m == SEG_BEACH_SAND) & ~deep
+    if frame is not None and frame.ndim == 3 and frame.size and frame.shape[2] == 3:
+        small = cv2.resize(frame, (_SEG_W, _SEG_H), interpolation=cv2.INTER_AREA)
+        lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)
+        pink = cv2.inRange(lab, np.array([115, 140, 100], np.uint8), np.array([198, 158, 120], np.uint8)) > 0
+        if ocean_mask is not None and ocean_mask.size:
+            pink &= cv2.resize(ocean_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST) == 0
+        sand |= pink & (m == SEG_OTHER)
+    water = deep | (m == SEG_SHALLOW_SHOAL)
+    if score_coastal_water_view(m, ocean_mask=ocean_mask) == 0:
+        water = deep
+
+    best: ShoreHint | None = None
+    candidates = [("沙滩", sand, 800, 1.0)]
+    if not sand_only:
+        candidates.append(("海面", water, 350, 3.0))
+    for kind, mask, minimum, weight in candidates:
+        clean = cv2.morphologyEx((mask & valid).astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        _, _, stats, centers = cv2.connectedComponentsWithStats(clean)
+        for (_, _, width, height, area), (cx, _) in zip(stats[1:], centers[1:]):
+            if area < minimum or width < 20 or height < 12 or area < 0.35 * width * height:
+                continue
+            # Same horizontal field of view as project_oblique_shift (900 px focal length at 1280).
+            yaw = math.degrees(math.atan2(float(cx) - _SEG_W / 2, 900.0 * _SEG_W / REFERENCE_SIZE[0]))
+            score = float(area) * weight / (1.0 + abs(yaw) / 25.0)
+            if best is None or score > best.score:
+                best = ShoreHint(score, yaw, kind)
+    return best
+
+
 def is_pier_blocking_oblique(pier_mask: Frame | None) -> tuple[bool, PierObstacle]:
     """Classify a `coastal_seg.onnx` 1280×720 wooden-pier mask in oblique beachcombing view.
 
@@ -404,14 +523,29 @@ def is_pier_blocking_oblique(pier_mask: Frame | None) -> tuple[bool, PierObstacl
     return (blocking, obs)
 
 
+def pier_sand_flank(
+    seg_mask: Frame | None, pier_mask: Frame | None, patrol_dir: str,
+) -> bool:
+    """A pier can hide the forward path and the boots while the inland flank remains open."""
+    if seg_mask is None or not seg_mask.size or pier_mask is None or not pier_mask.size:
+        return False
+    m = cv2.resize(seg_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST)
+    pier = cv2.resize(pier_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST) > 0
+    side = slice(88, 138) if patrol_dir == "ccw" else slice(182, 232)
+    lane = m[117:154, side]
+    wall = pier[117:154, side]
+    return bool(
+        np.mean((lane == SEG_BEACH_SAND) & ~wall) >= 0.50
+        and np.mean(wall | (lane == SEG_DEEP_OCEAN)) < 0.12
+    )
+
+
 @dataclass(frozen=True)
 class PierBypassStep:
-    """Closed-loop pier-bypass steering command driven by `coastal_seg.onnx` (`pier_left_x`/`pier_right_x`)."""
-
-    active: bool          # True while actively bypassing a pier; False when pier is cleanly cleared
-    yaw_deg: float        # Signed camera turn (+right, -left) to put pier safely on seaward side
-    walk_forward: bool    # True to sprint forward on dry sand past the pier (never freeze!)
-    rejoin_turn: bool = False  # True on exit tick: curve back seaward onto the shoreline past the pier
+    active: bool
+    walk_keys: tuple[str, ...] = ()
+    yaw_deg: float = 0.0
+    cleared: bool = False
 
 
 def compute_pier_bypass_step(
@@ -420,48 +554,36 @@ def compute_pier_bypass_step(
     *,
     elapsed_s: float,
     clear_streak: int,
-    max_duration_s: float = 9.0,
-    rejoin_yaw_deg: float | None = None,
+    clear_walk_s: float,
+    ground_clear: bool,
+    side_clear: bool,
+    back_clear: bool,
 ) -> PierBypassStep:
-    """Closed-loop inland sand bypass around a coastal wooden pier using `PierDetected` bounds.
-
-    - In `ccw` (sand LEFT, sea/pier RIGHT): turn left until `pier_left_x >= 760` (pier safely on right),
-      then sprint forward on the wide dry sand until the pier clears (`ahead_px < 18000` for 2 ticks
-      and `elapsed_s >= 2.2s`), then restore the pre-pier shoreline heading (`rejoin_yaw_deg` if supplied).
-    - In `cw` (sea/pier LEFT, sand RIGHT): mirror symmetrically (`pier_right_x <= 520`).
-    """
-    inland_sign = -1.0 if patrol_dir == "ccw" else 1.0
-    seaward_sign = -inland_sign
-    exit_yaw = float(rejoin_yaw_deg) if rejoin_yaw_deg is not None else (seaward_sign * 34.0)
-
-    if elapsed_s >= max_duration_s:
-        return PierBypassStep(active=False, yaw_deg=exit_yaw, walk_forward=False, rejoin_turn=True)
-
-    if not isinstance(pier_obs, PierDetected) or (pier_obs.ahead_px < 18000 and pier_obs.near_feet_px < 2000):
-        # Pier has left the forward cone -> walk straight forward past the pier width (`elapsed_s >= 2.2`)
-        # before restoring the pre-pier shoreline heading so we never turn back into the same pier!
-        if clear_streak >= 2 and elapsed_s >= 2.2:
-            return PierBypassStep(active=False, yaw_deg=exit_yaw, walk_forward=False, rejoin_turn=True)
-        return PierBypassStep(active=True, yaw_deg=0.0, walk_forward=True)
-
-    # Pier is still visible: push it cleanly onto the seaward half so dry sand opens straight ahead.
-    # Never spin in place longer than 1.6s (e.g. if standing ON the pier deck where near_feet_px stays high 360°):
-    # after 1.6s, commit to walking forward toward the clearer side to exit the pier instead of spinning!
-    allow_pivot = elapsed_s < 1.6
-    if patrol_dir == "ccw":
-        # Want pier_left_x >= 760 (pier cleanly on RIGHT half).
-        if allow_pivot and (pier_obs.pier_left_x < 560.0 or pier_obs.near_feet_px >= 12000):
-            return PierBypassStep(active=True, yaw_deg=inland_sign * 22.0, walk_forward=False)
-        if pier_obs.pier_left_x < 760.0:
-            return PierBypassStep(active=True, yaw_deg=inland_sign * (14.0 if allow_pivot else 8.0), walk_forward=True)
-        return PierBypassStep(active=True, yaw_deg=0.0, walk_forward=True)
-
-    # cw: want pier_right_x <= 520 (pier cleanly on LEFT half).
-    if allow_pivot and (pier_obs.pier_right_x > 720.0 or pier_obs.near_feet_px >= 12000):
-        return PierBypassStep(active=True, yaw_deg=inland_sign * 22.0, walk_forward=False)
-    if pier_obs.pier_right_x > 520.0:
-        return PierBypassStep(active=True, yaw_deg=inland_sign * (14.0 if allow_pivot else 8.0), walk_forward=True)
-    return PierBypassStep(active=True, yaw_deg=0.0, walk_forward=True)
+    """Keep the shoreline heading and sidestep around the inland end of the ramp."""
+    left = patrol_dir == "ccw"
+    side = "left" if left else "right"
+    if elapsed_s >= 7.0:
+        return PierBypassStep(False)
+    blocking = isinstance(pier_obs, PierDetected) and (
+        pier_obs.near_feet_px >= 4500 or pier_obs.ahead_px >= 55000
+    )
+    if blocking and isinstance(pier_obs, PierDetected):
+        # A central railing blocks W. Once the ramp is off-centre there is room for a diagonal.
+        central = pier_obs.pier_left_x < 680 if left else pier_obs.pier_right_x > 600
+        if side_clear and (central or not ground_clear or pier_obs.near_feet_px >= 4500):
+            keys = (side,) if central or not ground_clear else ("forward", side)
+            return PierBypassStep(True, keys)
+        if central or not ground_clear:
+            if back_clear and elapsed_s < 0.55:
+                return PierBypassStep(True, ("backward",))
+            # A brief occlusion is not a grass boundary. Wait for new ground evidence without turning.
+            return PierBypassStep(elapsed_s < 1.3)
+    if not ground_clear:
+        return PierBypassStep(False, yaw_deg=12.0 if left else -12.0)
+    # Require actual forward travel with a clear view. Time spent turning or strafing does not count.
+    if not blocking and clear_streak >= 3 and clear_walk_s >= 1.25:
+        return PierBypassStep(False, cleared=True)
+    return PierBypassStep(True, ("forward",))
 
 
 def _coastal_shoal_mask(shoal: MaskBool, deep: MaskBool, *, deep_px: int) -> MaskBool:
@@ -483,6 +605,25 @@ def _coastal_shoal_mask(shoal: MaskBool, deep: MaskBool, *, deep_px: int) -> Mas
     return out
 
 
+def _dry_lane_center(
+    sand: MaskBool, water: MaskBool, y0: int, y1: int, *, sea_right: bool, inset: float,
+) -> float | None:
+    """Sample the dry side of a sand/water boundary, keeping narrow beaches walkable."""
+    band = np.mean(sand[y0:y1], axis=0) >= 0.42
+    wet = np.mean(water[y0:y1], axis=0) >= 0.22
+    edges = np.flatnonzero(np.diff(np.pad(band.astype(np.int8), 1)))
+    candidates: list[float] = []
+    for start, stop in edges.reshape(-1, 2):
+        if stop - start < 10:
+            continue
+        seaward = wet[stop:stop + 24] if sea_right else wet[max(0, start - 24):start]
+        if np.count_nonzero(seaward) < 5:
+            continue
+        offset = min(inset, (stop - start) * 0.5)
+        candidates.append(float(stop - offset if sea_right else start + offset))
+    return min(candidates, key=lambda x: abs(x - _PLAYER_FEET_SEG[0]), default=None)
+
+
 def plan_sand_edge_route(
     seg_mask: Frame,
     *,
@@ -491,7 +632,7 @@ def plan_sand_edge_route(
     pier_mask: Frame | None = None,
     ocean_mask: Frame | None = None,
     pier_ahead: bool = False,
-    sand_offset_px: float = 26.0,
+    sand_offset_px: float = -18.0,
     deep_margin_px: float = 14.0,
     lookahead_px: float = 52.0,
 ) -> BeachRoute | None:
@@ -501,7 +642,9 @@ def plan_sand_edge_route(
     m = seg_mask if seg_mask.shape == (_SEG_H, _SEG_W) else cv2.resize(
         seg_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST,
     )
-    resolved_dir = patrol_dir if patrol_dir in ("ccw", "cw") else infer_patrol_dir(m)
+    if faces_seagrass_edge(m):
+        return None
+    resolved_dir = patrol_dir if patrol_dir in ("ccw", "cw") else infer_patrol_dir(m, ocean_mask=ocean_mask)
     if resolved_dir not in ("ccw", "cw"):
         return None
     ocean_side = patrol_dir_to_ocean_side(resolved_dir)
@@ -687,10 +830,36 @@ def plan_sand_edge_route(
     # beside the player (rejects horizontal inland grass bands sitting above dry sand with zero ocean!).
     lower_shoal_px = int(np.count_nonzero(shoal[115:, :]))
     has_coastal_water = (deep_px >= 120) or on_shallows or (lower_shoal_px >= 350)
+    if sand_offset_px < 0 and sand_px >= 420 and not front_blocked:
+        dry = sand & ~blocked
+        water = shoal | deep
+        sea_right = ocean_side == "right"
+        near = _dry_lane_center(dry, water, 126, 158, sea_right=sea_right, inset=-sand_offset_px)
+        ahead = _dry_lane_center(dry, water, 78, 108, sea_right=sea_right, inset=-sand_offset_px)
+        if has_coastal_water and (near is not None or ahead is not None):
+            target = ahead if ahead is not None else near
+            assert target is not None
+            dx = (near if near is not None else target) - px
+            slope = (ahead - near) if ahead is not None and near is not None else 0.0
+            # Only a change in the strip's direction should turn the camera.
+            tangent = math.degrees(math.atan2(slope, 52.0))
+            bearing = max(-45.0, min(45.0, math.degrees(math.atan2(target - px, 60.0))))
+            strafe = ("left" if dx < 0 else "right") if abs(dx) >= 12.0 else None
+            return BeachRoute(
+                resolved_dir, ocean_side, "sand_edge", bearing, True,
+                not on_shallows and strafe is None and abs(tangent) <= 10.0, on_shallows, shoal_px < 1200,
+                camera_deg=max(-22.0, min(22.0, tangent)), strafe=strafe,
+            )
+        # Near a pier or on a wide beach the waterline can leave the frame entirely.
+        # Continue on a confirmed dry corridor without following the grass/cliff edge.
+        if (
+            patrol_dir and not has_coastal_water
+            and np.mean(dry[129:158, 115:205]) >= 0.60
+            and np.mean(dry[86:126, 103:137]) >= 0.55 and np.mean(dry[86:126, 183:217]) >= 0.55
+        ):
+            return BeachRoute(resolved_dir, ocean_side, "dry_sand", 0.0, True, False, False, True, camera_deg=0.0)
     if sand_px >= 420 and (shoal_px + deep_px) >= 400 and has_coastal_water:
-        # Prefer wading firmly into the walkable shallow reef zone (`sand_offset_px`, e.g. 26px from dry sand)
-        # while staying safely clear of impassable deep ocean; step back to wet waterline (`10px`) or dry-sand
-        # rim (`-5px`) automatically on narrow beaches / steep convex capes.
+        # Curves and nearly horizontal shores can lack a row crossing. Trace inside the sand.
         bearing = _follow_contour(sand, sand_offset_px, anchor_is_sand=True)
         if bearing is None and sand_offset_px > 10.5:
             bearing = _follow_contour(sand, 10.0, anchor_is_sand=True)
@@ -704,7 +873,7 @@ def plan_sand_edge_route(
             elif front_blocked and abs(bearing) < 28.0:
                 bearing = -38.0 if resolved_dir == "ccw" else 38.0
             forward_clear = (not front_blocked) and abs(bearing) <= 52.0
-            sprint_clear = forward_clear and on_shallows and abs(bearing) <= 10.0 and shoal_px >= 1800
+            sprint_clear = forward_clear and not on_shallows and abs(bearing) <= 10.0
             return BeachRoute(
                 patrol_dir=resolved_dir,
                 ocean_side=ocean_side,
@@ -735,7 +904,7 @@ def plan_sand_edge_route(
                     bearing = -38.0 if resolved_dir == "ccw" else 38.0
             fwd_ok = on_shallows or is_forward_ground_beach(m, ocean_mask=ocean_mask)
             forward_clear = (not front_blocked) and fwd_ok and abs(bearing) <= 52.0
-            sprint_clear = forward_clear and on_shallows and abs(bearing) <= 10.0
+            sprint_clear = False
             return BeachRoute(
                 patrol_dir=resolved_dir,
                 ocean_side=ocean_side,
@@ -746,6 +915,8 @@ def plan_sand_edge_route(
                 on_shallows=on_shallows,
                 gap_ahead=False,
                 pier_wall_ahead=pier_wall_ahead,
+                camera_deg=0.0 if on_shallows and forward_clear else None,
+                strafe=("left" if resolved_dir == "ccw" else "right") if on_shallows and forward_clear else None,
             )
 
     # Wide-shoal fallback ONLY when actually wading on shallows (never on inland grass where sand_px is low!).
@@ -783,6 +954,8 @@ def plan_sand_edge_route(
             on_shallows=on_shallows,
             gap_ahead=False,
             pier_wall_ahead=False,
+            camera_deg=0.0,
+            strafe="left" if resolved_dir == "ccw" else "right",
         )
 
     return None
@@ -798,6 +971,8 @@ class PatrolHeadingTracker:
     reversals_corrected: int = 0
     _check_budget: int = 0
     _opposite_streak: int = 0
+    _aligned_streak: int = 0
+    _turn_latched: bool = False
     _last_turnaround_at: float = -999.0
 
     def lock(self, direction: str) -> bool:
@@ -828,7 +1003,7 @@ class PatrolHeadingTracker:
         return "待锁定"
 
     def arm_post_chase_check(self, frames: int = 6) -> None:
-        """Arm fast 2-frame post-chase anti-reversal verification right after a pursuit."""
+        """Recheck orientation after pursuit, still requiring water and sand evidence."""
         self._check_budget = max(self._check_budget, int(frames))
         self._opposite_streak = 0
 
@@ -838,39 +1013,43 @@ class PatrolHeadingTracker:
         *,
         ocean_mask: Frame | None = None,
         now: float | None = None,
-        cooldown_s: float = 6.0,
+        cooldown_s: float = 12.0,
     ) -> bool:
-        """Detect facing backward against locked loop — fast (2 frames) post-chase, debounced (4 frames) continuously.
-
-        Enforces a 6s turnaround cooldown and strict sunset-aware ocean/sand inference so noisy curves
-        never cause dizzying back-and-forth CW<->CCW flips, while catching genuine mid-patrol reversals!
-        """
+        """Allow one correction per confirmed reversal, then require stable alignment to re-arm."""
         if self.patrol_dir not in ("cw", "ccw") or seg_mask is None:
-            return False
-        if now is not None and (now - self._last_turnaround_at) < cooldown_s:
-            self._opposite_streak = 0
             return False
         post_chase = self._check_budget > 0
         if post_chase:
             self._check_budget -= 1
-        inferred = infer_patrol_dir(seg_mask, ocean_mask=ocean_mask, strict=not post_chase)
-        if inferred is None:
+        inferred = infer_patrol_dir(seg_mask, ocean_mask=ocean_mask, strict=True)
+        if inferred == self.patrol_dir:
+            self._aligned_streak += 1
+            if self._aligned_streak >= 6:
+                self._turn_latched = False
+            self._opposite_streak = self._check_budget = 0
             return False
-        needed = 2 if post_chase else 4
-        if inferred != self.patrol_dir:
-            self._opposite_streak += 1
-            if self._opposite_streak >= needed:
-                self._check_budget = 0
-                self._opposite_streak = 0
-                self.reversals_corrected += 1
-                if now is not None:
-                    self._last_turnaround_at = now
-                return True
-        else:
+        self._aligned_streak = 0
+        if (
+            inferred is None or self._turn_latched
+            or (now is not None and (now - self._last_turnaround_at) < cooldown_s)
+        ):
             self._opposite_streak = 0
-            if post_chase:
-                self._check_budget = 0
-        return False
+            return False
+        # Sea alone can swap sides at a bay. Confirm the opposite dry beach in the lower view too.
+        h, w = seg_mask.shape
+        sand_half = slice(0, w // 2) if inferred == "ccw" else slice(w // 2, w)
+        if np.mean(seg_mask[h // 2:, sand_half] == SEG_BEACH_SAND) < 0.16:
+            self._opposite_streak = 0
+            return False
+        self._opposite_streak += 1
+        if self._opposite_streak < (4 if post_chase else 8):
+            return False
+        self._opposite_streak = self._check_budget = 0
+        self._turn_latched = True
+        self.reversals_corrected += 1
+        if now is not None:
+            self._last_turnaround_at = now
+        return True
 
 
 @dataclass
@@ -890,17 +1069,17 @@ class PatrolSteering:
             if bearing * prev < 0:
                 # Suppress bang-bang left/right oscillation on sharp peninsulas.
                 kp *= 0.45
-            angle = max(-22.0, min(22.0, kp * bearing))
+            angle = max(-10.0, min(10.0, kp * bearing))
             return round(max(-240, min(240, angle * px_per_deg)))
-        self.ema = bearing if self.ema is None else (0.72 * bearing + 0.28 * self.ema)
+        self.ema = bearing if self.ema is None else (0.35 * bearing + 0.65 * self.ema)
         smoothed = self.ema
         prev, self.previous = self.previous, smoothed
-        if abs(smoothed) <= 4.5:
+        if abs(smoothed) <= 6.0:
             return 0
-        gain = 0.65 if abs(smoothed) < 18.0 else 0.85
+        gain = 0.28
         if smoothed * prev < 0 and abs(smoothed) < 25.0:
             gain *= 0.55
-        angle = max(-26.0, min(26.0, smoothed * gain))
+        angle = max(-5.0, min(5.0, smoothed * gain))
         return round(angle * px_per_deg)
 
 
