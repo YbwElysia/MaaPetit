@@ -225,25 +225,27 @@ def test_distant_side_lobster_requires_sustained_evidence_then_can_search(run, b
 
 def test_crop_loss_brakes_before_full_detector_and_keeps_tongs_down(run, blank, yellow):
     run.crop_detector = Mock(ready=True)
-    run.crop_detector.detect_crop.side_effect = [[target(7)], [], [target(8)]]
+    run.crop_detector.detect_crop.side_effect = [[target(7)], []] + [[target(8)]] * 3
 
     def check_brake(frame, **kwargs):
         assert not run.adapter.held and run._held("primary_action")
         assert ("down", ord("W")) in run.adapter.events
-        return [target(9)]
+        return [target(9 if run.rt.capture.call_count == 2 else 8)]
 
     run.detector.detect.side_effect = check_brake
-    run.rt.capture.side_effect = [blank, blank, yellow]
+    run.rt.capture.side_effect = [blank, blank] + [yellow] * 3
     assert run._approach(target(7), blank) is yellow
     assert_single_release(run)
 
 
 def test_clawed_lobster_waits_for_lowered_claws_then_walks_and_releases_on_prompt(run, blank, yellow, camera):
-    run.rt.capture.side_effect = [blank, blank, blank, yellow]
+    run.rt.capture.side_effect = [blank] * 5 + [yellow]
     run.detector.detect.side_effect = [
         [target(9, x=720, y=320)],
         [target(8, x=680, y=360)],
         [target(8, x=668, y=376)],
+        [target(8, x=658, y=380)],
+        [target(8, x=650, y=385)],
         [target(7, x=650, y=390)],
     ]
     assert run._approach(target(9, x=760, y=300), blank) is yellow
@@ -340,16 +342,17 @@ def test_lobsters_hold_tongs_and_stop_even_for_a_distant_warning(run, blank, yel
     def capture():
         assert run._held("primary_action")
         keys.append(set(run.adapter.held))
-        return yellow if len(keys) in (2, 3, 6) else blank
+        return yellow if len(keys) in (2, 3, 8 if warning == 9 else 6) else blank
 
     run.rt.capture.side_effect = capture
     run.detector.detect.side_effect = [
         [target(safe, y=130)],
         [target(warning, y=135)], [target(warning, y=140)],
+        *([[target(safe, y=145)]] * 2 if warning == 9 else []),
         [target(safe, y=155)], [target(safe, y=190)], [target(safe, y=225)],
     ]
     assert run._approach(target(safe, y=130), blank) is yellow
-    assert keys == [set(), moving, set(), set(), set(), moving]
+    assert keys == [set(), moving] + [set()] * (5 if warning == 9 else 3) + [moving]
     assert run.adapter.events[2:8] == [
         ("up", ord("W")), ("up", ord("D")),
         ("down", beach.VK_LSHIFT), ("up", beach.VK_LSHIFT),
@@ -362,9 +365,10 @@ def test_lobsters_hold_tongs_and_stop_even_for_a_distant_warning(run, blank, yel
 def test_lobster_warning_stops_until_safe_pose_even_with_yellow_button(run, yellow, warning, safe):
     run._walk("forward", "right")
     run.rt.capture.return_value = yellow
-    run.detector.detect.side_effect = [[target(warning)], [target(safe)]]
+    required = 3 if warning == 9 else 1
+    run.detector.detect.side_effect = [[target(warning)]] + [[target(safe)]] * required
     assert run._approach(target(warning), yellow) is yellow
-    assert run.rt.capture.call_count == 2
+    assert run.rt.capture.call_count == 1 + required
     assert run.adapter.events[2:4] == [("up", ord("W")), ("up", ord("D"))]
     assert_single_release(run)
 
@@ -410,9 +414,10 @@ def test_patrol_holds_through_long_warning_before_moving(run, yellow, warning, s
     run.rt.sleep.side_effect = lambda seconds: sleep(2.0)
     run._confirm = Mock(return_value="收获")
     run.rt.capture.return_value = yellow
-    run.detector.detect.side_effect = [[target(warning)]] * 5 + [[target(safe)]]
+    required = 3 if warning == 9 else 1
+    run.detector.detect.side_effect = [[target(warning)]] * 5 + [[target(safe)]] * required
     run._patrol()
-    assert run.detector.detect.call_count == 6
+    assert run.detector.detect.call_count == 5 + required
     assert beach.task_time.monotonic() > 6.0 and run.catches == 1
     assert_single_release(run)
 
@@ -585,9 +590,9 @@ def test_raised_clawed_lobster_preempts_langoustine_on_first_sighting_without_re
         return blank if len(states) == 1 else yellow
 
     run.rt.capture.side_effect = capture
-    run.detector.detect.side_effect = [[lang, clawed], [lang, clawed], [target(7, x=765, y=255)]]
+    run.detector.detect.side_effect = [[lang, clawed], [lang, clawed]] + [[target(7, x=765, y=255)]] * 3
     assert run._approach(lang, blank) is yellow
-    assert states == [(5, set()), (9, set()), (9, set())]
+    assert states == [(5, set()), (9, set()), (9, set()), (7, set()), (7, set())]
     assert run._last_approach_target.class_id == 7
     assert_single_release(run)
 
@@ -696,11 +701,8 @@ def test_clawed_lobster_never_abandoned_to_distant_crab_on_brief_occlusion(run, 
     # While approaching a clawed lobster (9/7), brief occlusion with a distant crab (1) on screen must NOT
     # switch to the lower-priority crab. Only release the tongs after seeing the lobster again.
     distant_crab = target(1, x=450, y=120)
-    run.rt.capture.side_effect = [blank, blank, blank, blank, yellow, yellow]
-    run.detector.detect.side_effect = [
-        [distant_crab], [distant_crab], [distant_crab], [distant_crab], [target(7, x=524, y=321)],
-        [target(7, x=524, y=321)],
-    ]
+    run.rt.capture.side_effect = [blank] * 4 + [yellow] * 4
+    run.detector.detect.side_effect = [[distant_crab]] * 4 + [[target(7, x=524, y=321)]] * 4
     assert run._approach(target(9, x=524, y=321), blank) is yellow
     assert_single_release(run)
     assert not run._held("primary_action")
@@ -720,11 +722,12 @@ def test_clawed_lobster_warning_misread_as_langoustine_keeps_lock_and_freezes(ru
         [target(9, x=625, y=252)],
         *([[target(6, x=621, y=252)]] * 14),
         [target(9, x=620, y=255)],
-        [target(8, x=621, y=256)],
+        *([[target(8, x=621, y=256)]] * 3),
     ]
     assert run._approach(target(7, x=630, y=250), blank) is yellow
-    assert len(states) == 17 and run.missed == 0
-    assert all(kind == 9 and not held for kind, held, _ in states[1:])
+    assert len(states) == 19 and run.missed == 0
+    assert all(kind == 9 and not held for kind, held, _ in states[1:17])
+    assert all(not held for _, held, _ in states[17:])
     assert all(c.args[1] == 0 and 0 < c.args[2] <= beach._SNEAK_PITCH_STEP for c in camera.call_args_list)
     assert sum(c.args[2] for c in camera.call_args_list) <= 540
     assert run._last_approach_target.class_id == 8
@@ -938,34 +941,85 @@ def test_locked_lobster_holds_through_90_second_occlusion_and_peeks_at_full_pitc
 
 
 @pytest.mark.parametrize(("x", "y"), [(671, 308), (859, 265)])
-def test_locked_lobster_widens_search_after_a_raised_pose_and_rechecks_each_step(run, blank, yellow, x, y):
-    raised = target(9, x=x, y=y)
-    steps = []
-    sleep = run.rt.sleep.side_effect
+def test_raised_claws_stay_still_across_loss_and_side_flicker(run, blank, yellow, x, y):
+    raised, side = target(9, x=x, y=y), target(7, x=x, y=y)
+    run.detector.detect.side_effect = [[raised]] * 9 + [[]] * 32 + [[side]] * 2 + [[raised], [side], [], [side]] + [[side]] * 2
+    run.rt.capture.side_effect = [blank] * 41 + [yellow] * 8
+    assert run._approach(raised, blank) is yellow
+    assert run.rt.capture.call_count == 49
+    assert run.adapter.events == [("down", 0), ("up", 0)]
+    assert_single_release(run)
 
-    def elapsed(seconds):
-        if run._held("left") or run._held("right"):
-            assert run.chase_dy == 540 and run._held("primary_action")
-            assert seconds <= 0.12
-            steps.append((run.rt.capture.call_count, seconds))
-        sleep(seconds)
+
+@pytest.mark.parametrize("raised_in_crop", [True, False])
+def test_side_pose_cannot_override_same_frame_raised_claws(run, yellow, raised_in_crop):
+    run.crop_detector = Mock(ready=True)
+    raised, side = target(9), target(7)
+    run.detector.detect.side_effect = lambda *a, **kw: [side if raised_in_crop or run.rt.capture.call_count > 4 else raised]
+    run.crop_detector.detect_crop.side_effect = lambda *a, **kw: [
+        raised if raised_in_crop and run.rt.capture.call_count <= 4 else side
+    ]
+    run.rt.capture.return_value = yellow
+    assert run._approach(raised, yellow) is yellow
+    assert run.rt.capture.call_count == 7
+    assert run.adapter.events == [("down", 0), ("up", 0)]
+    assert_single_release(run)
+
+
+@pytest.mark.parametrize("end", ["yellow", "timeout", "raised", "crop_raised", "blocked", "immediate"])
+def test_lowered_during_turn_restores_yaw_then_advances_until_cue_or_two_seconds(run, blank, yellow, end):
+    raised = target(9, y=410)
+    side = target(7, x=640 + beach.project_oblique_shift(10, 0)[0], y=410)
+    run.chase_dy = 540
+    run.heading.total_yaw_deg = 74.0
+    run.detector.detect.side_effect = [[raised]] * 3 + [[]] * 4 + [[side]] * 3 + [[target(7, y=410)]] + [
+        [raised] if end == "raised" and i >= 3 else [] for i in range(30)
+    ]
+    run._search_lane_clear = Mock(side_effect=lambda *a: end != "blocked" or run.rt.capture.call_count < 14)
+    if end == "crop_raised":
+        run.crop_detector = Mock(ready=True)
+        run.crop_detector.detect_crop.side_effect = lambda *a, **kw: [raised] if run.rt.capture.call_count >= 15 else []
+    started = None
 
     def capture():
-        assert run._held("primary_action") and not run.adapter.held
-        return yellow if run.rt.capture.call_count >= 43 else blank
+        nonlocal started
+        tick = run.rt.capture.call_count
+        assert run._held("primary_action")
+        if tick <= 10:
+            assert not run.adapter.held
+            if tick >= 8:
+                assert run.heading.total_yaw_deg == pytest.approx(84)
+            return yellow if tick == 10 else blank
+        assert run.heading.total_yaw_deg == pytest.approx(74)
+        if tick == 11:
+            assert not run.adapter.held
+            return yellow if end == "immediate" else blank
+        if run._held("forward"):
+            assert run.adapter.held == {ord("W")}
+            if started is None:
+                started = run._forward_since
+            assert beach.task_time.monotonic() - started < 2.0
+            run.rt.sleep(0.10)
+            return yellow if tick == 15 and end in ("yellow", "raised", "crop_raised") else blank
+        assert started is not None
+        duration = beach.task_time.monotonic() - started
+        if end == "timeout":
+            assert 2 <= duration < 2.18
+        else:
+            assert end in ("raised", "crop_raised", "blocked") and 0.29 <= duration < 0.65
+        raise TaskStopped("checked brake")
 
-    run.rt.sleep.side_effect = elapsed
     run.rt.capture.side_effect = capture
-    # A previously raised claw vanishes behind the player. A larger displacement
-    # brings the same animal back into view, well outside the normal match radius.
-    run.detector.detect.side_effect = (
-        [[raised]] * 9 + [[]] * 32 + [[target(9, x=x - 214, y=y)]] + [[target(7, x=x - 214, y=y)]] * 2
-    )
-    assert run._approach(raised, blank) is yellow
-    assert len(steps) >= 4 and len({f for f, _ in steps}) == len(steps)
-    assert all(10 <= f < 42 for f, _ in steps)
-    assert run._last_approach_target.center == (x - 214, y)
-    assert_single_release(run)
+    if end in ("yellow", "immediate"):
+        assert run._approach(raised, blank) is yellow
+        assert run.rt.capture.call_count == (15 if end == "yellow" else 11)
+        assert_single_release(run)
+    else:
+        with pytest.raises(TaskStopped, match="checked brake"):
+            run._approach(raised, blank)
+        assert run._held("primary_action") and not run.releases
+    assert run.adapter.events.count(("down", ord("W"))) == (0 if end == "immediate" else 1)
+    assert not any(code in (ord("A"), ord("D"), ord("S")) for _, code in run.adapter.events)
 
 
 def test_short_glimpse_during_lateral_search_preserves_the_return_path(run, blank, yellow):
@@ -980,8 +1034,8 @@ def test_short_glimpse_during_lateral_search_preserves_the_return_path(run, blan
 
 def test_returning_warning_interrupts_first_wide_peek_immediately(run, blank, yellow):
     lobster = target(7, y=415)
-    run.detector.detect.side_effect = [[lobster]] * 8 + [[], []] + [[target(9, y=400)]] * 3 + [[lobster]] * 2
-    run.rt.capture.side_effect = [blank] * 13 + [yellow] * 2
+    run.detector.detect.side_effect = [[lobster]] * 8 + [[], []] + [[target(9, y=400)]] * 3 + [[lobster]] * 4
+    run.rt.capture.side_effect = [blank] * 13 + [yellow] * 4
     assert run._approach(lobster, blank) is yellow
     assert run.adapter.events.count(("down", ord("A"))) == 1
     assert ("down", ord("D")) not in run.adapter.events
@@ -1000,11 +1054,11 @@ def test_locked_lobster_requires_persistent_uncontested_icon_after_long_occlusio
 
 def test_locked_warning_and_temporary_overlay_never_release_or_walk(run, blank, yellow):
     raised = target(9, y=380)
-    run._blocked.side_effect = [False, False, True, True] + [False] * 37
+    run._blocked.side_effect = [False, False, True, True] + [False] * 39
     run.rt.capture.return_value = yellow
-    run.detector.detect.side_effect = [[raised]] * 2 + [[]] * 35 + [[raised], [target(7, y=390)]]
+    run.detector.detect.side_effect = [[raised]] * 2 + [[]] * 35 + [[raised]] + [[target(7, y=390)]] * 3
     assert run._approach(raised, blank) is yellow
-    assert run.rt.capture.call_count == 41
+    assert run.rt.capture.call_count == 43
     assert run.adapter.events == [("down", 0), ("up", 0)]
     assert_single_release(run)
 
@@ -1012,8 +1066,8 @@ def test_locked_warning_and_temporary_overlay_never_release_or_walk(run, blank, 
 def test_confirmed_lobster_holds_at_blocked_path_and_resumes_when_clear(run, blank, yellow, monkeypatch):
     guard = target(9, y=180)
     monkeypatch.setattr(beach, "path_hits_deep_ocean", Mock(return_value=True))
-    run.rt.capture.side_effect = [blank] * 5 + [yellow]
-    run.detector.detect.side_effect = [[guard], [guard]] + [[target(8, y=180)]] * 3 + [[target(7, y=225)]]
+    run.rt.capture.side_effect = [blank] * 7 + [yellow]
+    run.detector.detect.side_effect = [[guard], [guard]] + [[target(8, y=180)]] * 5 + [[target(7, y=225)]]
     assert run._approach(guard, blank) is yellow
     assert beach.path_hits_deep_ocean.called
     assert run.adapter.events == [("down", 0), ("up", 0)]

@@ -142,6 +142,27 @@ class ClawedLobsterLock:
     next_side: str | None = None
     next_step_at: float = 0.0
     clear_prompts: int = 0
+    waiting_for_lower: bool = False
+    lowered_frames: int = 0
+
+    def observe_claws(self, target: BeachDetection | None, *, min_confidence: float) -> bool:
+        """Return true once on a stable transition out of a raised pose."""
+        if target is not None and lobster_warning(target) == CLAWED_RAISED:
+            self.waiting_for_lower = True
+        if not self.waiting_for_lower:
+            return False
+        if (
+            target is None or target.class_id not in (7, CLAWED_FRONT)
+            or lobster_warning(target) is not None or target.confidence < min_confidence
+        ):
+            self.lowered_frames = 0
+            return False
+        self.lowered_frames += 1
+        if self.lowered_frames < 3:
+            return False
+        self.lowered_frames = 0
+        self.waiting_for_lower = False
+        return True
 
     @property
     def confirmed(self) -> bool:

@@ -1,4 +1,23 @@
 export default {
+  beachRoute: {
+    title: '潮干狩りの軌跡',
+    empty: '潮干狩り開始時に自動で記録',
+    all: '全行程',
+    recent: '直近60秒',
+    patrol: '巡回',
+    chase: '追跡',
+    detour: '迂回',
+    start: '開始地点',
+    current: '現在地',
+    stalled: '立ち往生の可能性',
+    orientation: '開始時の向き',
+    relative: '相対位置の推定',
+    idle: '停止中',
+    checking: '移動を確認中',
+    uncertain: '地面が不明瞭なため記録を一時停止',
+    previous: '前回の記録',
+    paused: '更新待ち',
+  },
   handbook: {
     advancedIslet: "上級",
     notVisited: "未訪問",
