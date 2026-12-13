@@ -121,6 +121,7 @@ const FISHING_MODE_LABELS: Record<string, string> = {
   spot: '定点钓鱼',
   bazaar_bridge: '街市桥钓',
   inland_lake: '鱼塘钓鱼',
+  beachcombing: '自动赶海',
   assist: '常驻钓鱼',
 };
 

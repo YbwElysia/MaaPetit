@@ -2188,6 +2188,8 @@ export default {
         'Galactic Bazaar daily incomplete: confirm Galactic Bazaar is unlocked and travelable on the map.',
       fishing_spot:
         'Spot Auto-Fishing interrupted: stand facing water with a rod equipped and ensure backpack space is available.',
+      beachcombing:
+        'Coastal Auto-Beachcombing interrupted: stand on an open beach or shallow shore, ensure tongs are in your tool wheel, and keep backpack space available.',
     },
   },
 

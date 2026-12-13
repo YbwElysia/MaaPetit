@@ -138,7 +138,7 @@ export const HARVEST_KIND_META: Record<HarvestKind, HarvestKindMeta> = {
     unit: '只',
     speciesLabel: '赶海生物',
     emptyTitle: '暂无赶海统计记录',
-    emptyHint: '开启常驻辅助并勾选「常驻收获统计」后，无论自动赶海还是手动捕捉，都会自动记录每日战报、紫金与焕彩产出。',
+    emptyHint: '运行「海岸巡逻自动赶海」任务，或开启常驻辅助并勾选「常驻收获统计」后，都会自动记录每日赶海战报、紫金与焕彩产出。',
     clearLabel: '赶海统计',
   },
   insect: {

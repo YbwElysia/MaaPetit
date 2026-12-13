@@ -150,6 +150,7 @@
     "tasks/StartGame.json",
     "tasks/Routine.json",
     "tasks/Fishing.json",
+    "tasks/Beachcombing.json",
     "tasks/Cooking.json",
     "tasks/TreeChopping.json",
     "tasks/CloseGame.json",

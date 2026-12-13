@@ -56,7 +56,7 @@ function writePersistedWizardIds(ids: string[]): void {
 }
 const EMPTY_WINDOWS: Win32Window[] = [];
 const EMPTY_PRESETS: PresetItem[] = [];
-const STARTER_PRESET_ORDER = ['DailyClaims', 'Fishing', 'CoastalFishing', 'AutoCook'] as const;
+const STARTER_PRESET_ORDER = ['DailyClaims', 'Fishing', 'CoastalFishing', 'Beachcombing', 'AutoCook'] as const;
 
 type WizardStep = 'notice' | 'presets' | 'connect';
 
@@ -66,6 +66,7 @@ function resolvePresetBundledIcon(preset: PresetItem): string {
   if (name.includes('daily') || icon === 'gift') return GAME_ICONS.gift;
   if (name.includes('bazaar') || name.includes('bridge')) return GAME_ICONS.starsea;
   if (name.includes('fish') || icon === 'fish' || icon === 'compass') return GAME_ICONS.fish;
+  if (name.includes('beach') || name.includes('shore') || icon === 'shell') return GAME_ICONS.shell;
   if (name.includes('cook')) return GAME_ICONS.dish;
   if (name.includes('crop') || name.includes('market')) return GAME_ICONS.wheat;
   if (name.includes('flower')) return GAME_ICONS.flower;

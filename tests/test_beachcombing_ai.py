@@ -1,0 +1,703 @@
+"""Offline beachcombing detector, oblique 4-class segmenter, sand-edge patrol and target lock tests."""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from maapetit.agent import beachcombing_ai as ai
+from maapetit.agent import beachcombing_vision as vision
+from maapetit.agent import ort_ctypes
+from maapetit.agent.beachcombing_ai import (
+    SEG_BEACH_SAND,
+    SEG_DEEP_OCEAN,
+    SEG_OTHER,
+    SEG_SHALLOW_SHOAL,
+    BeachDetection,
+)
+
+
+def _predictions(*rows: tuple[float, float, float, float, int, float]) -> np.ndarray:
+    output = np.zeros((1, 19, len(rows)), dtype=np.float32)
+    for i, (cx, cy, w, h, class_id, confidence) in enumerate(rows):
+        output[0, :4, i] = cx, cy, w, h
+        output[0, 4 + class_id, i] = confidence
+    return output
+
+
+class TestBeachDetector(unittest.TestCase):
+    def test_letterbox_rgb_xyxy_and_per_class_nms_for_both_layouts(self) -> None:
+        # Default beachcombing_det.onnx is 16:9 native 544x960 (scale=0.75, pad_x=0, pad_y=2 for 1280x720).
+        output = _predictions(
+            (300.375, 227.1875, 60, 30, 3, 0.90),
+            (303, 228, 60, 30, 3, 0.85),
+            (300.375, 227.1875, 60, 30, 9, 0.80),
+            (600, 392, 75, 30, 5, 0.249),
+            (960, 542, 30, 30, 14, 0.25),
+        )
+        output[0, 4, 0] = 0.7
+        frame = np.full((720, 1280, 3), (0, 51, 255), dtype=np.uint8)
+        net = Mock()
+        with patch.object(ai, "create_ort_session", return_value=net):
+            detector = ai.BeachDetectorAI()
+        for layout in (output, output.transpose(0, 2, 1)):
+            with self.subTest(shape=layout.shape):
+                net.forward.return_value = layout
+                hits = detector.detect(frame)
+                self.assertEqual([d.class_id for d in hits], [3, 9, 14])
+                self.assertAlmostEqual(hits[0].confidence, 0.9)
+                self.assertEqual(hits[0].box, (360.5, 280.25, 440.5, 320.25))
+                self.assertEqual(hits[0].center, (400.5, 300.25))
+                self.assertEqual(hits[2].box, (1260, 700, 1280, 720))
+                self.assertEqual(detector.detect(frame, confidence=0.95), [])
+        blob = net.setInput.call_args.args[0]
+        self.assertEqual(blob.shape, (1, 3, 544, 960))
+        np.testing.assert_allclose(blob[0, :, 1, 0], 114 / 255)
+        np.testing.assert_allclose(blob[0, :, 2, 0], [1, 0.2, 0])
+
+    def test_detect_crop_maps_roi_coordinates_back_to_full_frame(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        net = Mock()
+        # 384x384 crop over 512x512 ROI (scale=0.75, pad=0) centered at (700, 360) -> cx0=444, cy0=104.
+        net.forward.return_value = _predictions((192.0, 192.0, 30.0, 30.0, 1, 0.88))
+        with patch.object(ai, "create_ort_session", return_value=net):
+            crop_det = ai.BeachDetectorAI(ai.BEACH_CROP_MODEL_PATH)
+        hits = crop_det.detect_crop(frame, (700.0, 360.0), crop_size=512)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].class_id, 1)
+        self.assertEqual(hits[0].center, (700.0, 360.0))
+
+    def test_nms_uses_iou_045(self) -> None:
+        output = _predictions(
+            (100, 300, 100, 50, 1, 0.95),
+            (137, 300, 100, 50, 1, 0.8),
+            (138, 300, 100, 50, 1, 0.7),
+        )
+        hits = ai._decode(output, width=960, height=960, scale=1, pad_x=0, pad_y=0, confidence=0.25)
+        self.assertEqual([d.center for d in hits], [(100, 300), (138, 300)])
+
+    def test_padding_degenerate_and_nonfinite_boxes_are_dropped(self) -> None:
+        output = _predictions(
+            (210, 0, 30, 30, 6, 0.85),
+            (100, 480, 30, 30, 2, 0.9),
+            (800, 480, 30, 30, 3, 0.9),
+            (500, 480, 30, -1, 4, 0.9),
+            (500, 480, 0, 30, 5, 0.9),
+            (np.nan, 480, 30, 30, 8, 0.9),
+        )
+        hits = ai._decode(output, width=720, height=1280, scale=0.75, pad_x=210, pad_y=0, confidence=0.25)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].box, (0, 0, 20, 20))
+
+    def test_empty_and_wrong_model_output(self) -> None:
+        kwargs = dict(width=960, height=960, scale=1, pad_x=0, pad_y=0, confidence=0.25)
+        self.assertEqual(ai._decode(_predictions(), **kwargs), [])
+        for shape in ((1, 6, 8400), (2, 19, 12), (19,)):
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
+                ai._decode(np.zeros(shape, dtype=np.float32), **kwargs)
+
+    def test_bundled_onnx_models_infer_with_default_backend_and_opencv_fallback(self) -> None:
+        self.assertTrue(ai.BEACH_MODEL_PATH.is_file())
+        self.assertTrue(ai.BEACH_SEG_MODEL_PATH.is_file())
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        with patch.object(ort_ctypes, "_dml_enabled", return_value=True) as global_option:
+            detector = ai.BeachDetectorAI()
+            segmenter = ai.BeachSegmenterAI()
+            global_option.assert_not_called()
+        with patch.object(ai, "create_ort_session", return_value=None):
+            det_fb = ai.BeachDetectorAI()
+            seg_fb = ai.BeachSegmenterAI()
+        for m in (detector, det_fb, segmenter, seg_fb):
+            self.addCleanup(m.close)
+        self.assertEqual(det_fb.backend, "opencv_dnn")
+        self.assertEqual(seg_fb.backend, "opencv_dnn")
+        if ort_ctypes.get_ort_runtime() is not None:
+            self.assertEqual(detector.backend, "onnxruntime")
+            self.assertEqual(segmenter.backend, "onnxruntime")
+        for model in (detector, det_fb):
+            self.assertTrue(model.ready)
+            self.assertEqual(model.detect(frame), [])
+            self.assertEqual(model.detect(frame[:0]), [])
+            model.close()
+            self.assertFalse(model.ready)
+            self.assertEqual(model.detect(frame), [])
+        for seg in (segmenter, seg_fb):
+            self.assertTrue(seg.ready)
+            res = seg.segment(frame)
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res.mask.shape, (192, 320))
+            self.assertIsNone(seg.segment(frame[:0]))
+            seg.close()
+            self.assertFalse(seg.ready)
+            self.assertIsNone(seg.segment(frame))
+
+    def test_custom_weights_size_and_cache_isolation(self) -> None:
+        custom = Path("custom.onnx")
+        with (
+            patch.object(ai, "_DETECTORS", {}),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(Path, "read_bytes", return_value=b"imgsz\x12\x0a[640, 640]"),
+            patch.object(ai, "create_ort_session", return_value=Mock()) as load,
+        ):
+            default = ai.get_beach_detector()
+            self.assertIsNotNone(default)
+            self.assertIs(default, ai.get_beach_detector(ai.BEACH_MODEL_PATH))
+            custom_cpu = ai.get_beach_detector(custom)
+            self.assertIsNot(custom_cpu, default)
+            custom_dml = ai.get_beach_detector(custom, use_dml=True)
+            self.assertIsNot(custom_cpu, custom_dml)
+            self.assertIs(custom_cpu, ai.get_beach_detector(custom))
+            self.assertEqual([call.kwargs["use_dml"] for call in load.call_args_list], [False, False, True])
+            self.assertEqual(load.call_args.kwargs["warmup_shape"], (1, 3, 640, 640))
+        self.assertIsNone(ai.get_beach_detector(ai.BEACH_MODEL_PATH.with_name("__missing__.onnx")))
+        self.assertIsNone(ai.get_beach_segmenter(ai.BEACH_SEG_MODEL_PATH.with_name("__missing__.onnx")))
+
+    def test_session_dml_override_and_legacy_default(self) -> None:
+        class ProbeComplete(Exception):
+            pass
+
+        for requested, inherited in ((True, False), (False, True), (None, True), (None, False)):
+            with (
+                self.subTest(requested=requested, inherited=inherited),
+                patch.object(ort_ctypes, "_dml_enabled", return_value=inherited) as option,
+                patch.object(ort_ctypes, "_dml_device_candidates", side_effect=ProbeComplete) as probe,
+                patch.object(ort_ctypes, "get_ort_runtime") as runtime,
+            ):
+                runtime.return_value.CreateSessionOptions.side_effect = ProbeComplete
+                kwargs = {} if requested is None else {"use_dml": requested}
+                self.assertIsNone(ort_ctypes.create_ort_session(b"test", **kwargs))
+                self.assertEqual(option.called, requested is None)
+                self.assertEqual(probe.called, inherited if requested is None else requested)
+
+
+def _target(class_id: int, x: float = 640, y: float = 420, size: float = 40, score: float = 0.8) -> BeachDetection:
+    r = size / 2
+    return BeachDetection(class_id, score, (x - r, y - r, x + r, y + r))
+
+
+class TestSandEdgeRoute(unittest.TestCase):
+    def _base_mask(self, fill: int = SEG_SHALLOW_SHOAL) -> np.ndarray:
+        m = np.full((192, 320), fill, dtype=np.uint8)
+        m[:36, :] = SEG_OTHER  # sky above horizon
+        return m
+
+    def test_follows_seaward_sand_edge_in_ccw_and_cw(self) -> None:
+        # CCW: sand on left (x < 140), shallow shoal on right (x >= 140)
+        ccw = self._base_mask()
+        ccw[36:, :140] = SEG_BEACH_SAND
+        route = vision.plan_sand_edge_route(ccw)
+        assert route is not None
+        self.assertEqual((route.patrol_dir, route.ocean_side, route.mode), ("ccw", "right", "sand_edge"))
+        self.assertTrue(route.forward_clear and abs(route.bearing_deg) <= 12.0)
+
+        # CW mirror: sand on right (x >= 180), shallow shoal on left
+        cw = ccw[:, ::-1].copy()
+        route_cw = vision.plan_sand_edge_route(cw)
+        assert route_cw is not None
+        self.assertEqual((route_cw.patrol_dir, route_cw.ocean_side, route_cw.mode), ("cw", "left", "sand_edge"))
+        self.assertTrue(route_cw.forward_clear and abs(route_cw.bearing_deg) <= 12.0)
+
+    def test_ignores_isolated_shadow_blobs_and_hugs_real_border_sand(self) -> None:
+        m = self._base_mask()
+        m[36:, :110] = SEG_BEACH_SAND
+        # Isolated fake sand blob near bottom center (e.g. shadow) should be ignored.
+        m[145:175, 165:220] = SEG_BEACH_SAND
+        route = vision.plan_sand_edge_route(m, patrol_dir="ccw")
+        assert route is not None
+        self.assertEqual(route.mode, "sand_edge")
+        # Sand is to the left of player (x=110 vs px=160), so route pulls gently left (< 0), never backward.
+        self.assertTrue(-50.0 < route.bearing_deg < 0.0)
+
+    def test_deep_edge_fallback_when_sand_is_offscreen(self) -> None:
+        m = self._base_mask()
+        m[36:, 215:] = SEG_DEEP_OCEAN
+        route = vision.plan_sand_edge_route(m)
+        assert route is not None
+        self.assertEqual((route.patrol_dir, route.ocean_side, route.mode), ("ccw", "right", "deep_edge"))
+        self.assertTrue(route.forward_clear and abs(route.bearing_deg) <= 25.0)
+
+    def test_wide_shoal_drifts_toward_sand_and_detours_around_reef_box(self) -> None:
+        m = self._base_mask()
+        route = vision.plan_sand_edge_route(m, patrol_dir="ccw")
+        assert route is not None
+        self.assertEqual(route.mode, "shoal_drift")
+        self.assertTrue(route.forward_clear and route.bearing_deg < 0.0)
+
+        # Reef rock blocking straight ahead triggers non-clear detour toward sand/clearer side.
+        blocked = vision.plan_sand_edge_route(m, patrol_dir="ccw", reef_boxes=[(520.0, 260.0, 760.0, 520.0)])
+        assert blocked is not None
+        self.assertFalse(blocked.forward_clear)
+        self.assertLessEqual(blocked.bearing_deg, -20.0)
+
+    def test_all_blocked_returns_none(self) -> None:
+        m = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+        self.assertIsNone(vision.plan_sand_edge_route(m, patrol_dir="ccw"))
+
+    def test_rejects_landward_grass_edge_and_picks_only_seaward_sand_edge(self) -> None:
+        # Left = inland grass (SEG_OTHER), middle = beach sand, far right = real water (shoal + deep).
+        m = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+        m[36:, 110:215] = SEG_BEACH_SAND
+        m[36:, 215:270] = SEG_SHALLOW_SHOAL
+        m[36:, 270:] = SEG_DEEP_OCEAN
+        # In CW mode (ocean should be on left), the left border of sand is inland grass (SEG_OTHER) -> rejected!
+        # Only deep_edge / seaward side is valid, never the landward grass edge on the left.
+        m_grass_only = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+        m_grass_only[36:, 160:] = SEG_BEACH_SAND
+        self.assertIsNone(vision.plan_sand_edge_route(m_grass_only, patrol_dir="cw"))
+        # In CCW mode (sand left, sea right), it picks the RIGHT (seaward) edge of sand (bearing > 0 toward water).
+        route = vision.plan_sand_edge_route(m, patrol_dir="ccw")
+        assert route is not None
+        self.assertEqual(route.mode, "sand_edge")
+        self.assertGreater(route.bearing_deg, 10.0)
+
+    def test_path_hits_deep_ocean_ignores_distant_horizon_behind_crab(self) -> None:
+        m = self._base_mask()
+        # Distant deep ocean only at top horizon (y < 60), crab sits in shallow shoal at (720, 260) -> seg (180, 69).
+        m[:60, :] = SEG_DEEP_OCEAN
+        self.assertFalse(vision.path_hits_deep_ocean(m, (720.0, 260.0)))
+        # Real deep ocean blocking between player feet (160, 142) and target -> True.
+        m[75:125, 145:195] = SEG_DEEP_OCEAN
+        self.assertTrue(vision.path_hits_deep_ocean(m, (720.0, 260.0)))
+        # Non-mutually-exclusive joint fusion (Round 26):
+        # 1) A detected blue reef rock (class 14) painted as SEG_DEEP_OCEAN must NOT abort pursuit!
+        self.assertFalse(
+            vision.path_hits_deep_ocean(m, (720.0, 260.0), reef_boxes=[(580.0, 280.0, 780.0, 470.0)])
+        )
+        # 2) Evening shallow-bay reflection at target only (beach_seg=0.60, coastal_seg=0.00) -> NOT deep ocean!
+        m_bay = self._base_mask()
+        m_bay[60:80, 145:190] = SEG_DEEP_OCEAN
+        empty_om = np.zeros((720, 1280), dtype=np.uint8)
+        self.assertFalse(vision.path_hits_deep_ocean(m_bay, (720.0, 260.0), ocean_mask=empty_om))
+        # 3) Joint consensus (BOTH beach_seg AND coastal_seg confirm deep ocean) -> True!
+        full_om = np.zeros((720, 1280), dtype=np.uint8)
+        full_om[220:320, 580:780] = 255
+        self.assertTrue(vision.path_hits_deep_ocean(m_bay, (720.0, 260.0), ocean_mask=full_om))
+
+    def test_optical_flow_measures_horizontal_pan_shift(self) -> None:
+        import cv2
+        base = np.full((720, 1280, 3), 90, dtype=np.uint8)
+        for cx in range(120, 1200, 140):
+            for cy in range(220, 620, 120):
+                cv2.circle(base, (cx, cy), 34, (200, 160, 80), -1)
+        # Shift scene LEFT by 32px in 1280p (simulating a right camera pan).
+        shifted = np.roll(base, -32, axis=1)
+        g0 = vision.to_flow_gray(base)
+        g1 = vision.to_flow_gray(shifted)
+        est = vision.estimate_optical_flow(g0, g1)
+        self.assertLess(est.bg_dx, -20.0)
+        self.assertAlmostEqual(est.bg_dy, 0.0, delta=6.0)
+
+
+class TestBeachTracking(unittest.TestCase):
+    def test_oblique_projection_translates_horizontally_and_vertically(self) -> None:
+        dx, dy = vision.project_oblique_shift(15.0, 120, vertical_scale=1.0)
+        self.assertTrue(-260.0 < dx < -220.0)
+        self.assertAlmostEqual(dy, -27.6, places=1)
+        dx_left, dy0 = vision.project_oblique_shift(-10.0, 0)
+        self.assertGreater(dx_left, 140.0)
+        self.assertEqual(dy0, 0.0)
+
+    def test_lower_camera_only_near_a_level_target(self) -> None:
+        self.assertFalse(vision.is_near_level_target(_target(3, y=230)))
+        self.assertFalse(vision.is_near_level_target(_target(3, y=420)))
+        self.assertTrue(vision.is_near_level_target(_target(3, y=485)))
+        self.assertFalse(vision.is_near_level_target(_target(3, x=100, y=500)))
+        self.assertFalse(vision.is_near_level_target(_target(14, y=510)))
+        self.assertTrue(vision.is_near_level_target(_target(9, y=420, size=110)))
+        self.assertTrue(vision.is_near_level_target(_target(3, y=422), vertical_scale=0.9))
+
+    def test_nearest_target_and_ignore_list(self) -> None:
+        ignored = [_target(c) for c in (10, 11, 12, 13, 14)]
+        self.assertIsNone(vision.select_target(ignored))
+        self.assertIsNone(vision.select_target([]))
+        for hit in ignored:
+            self.assertIsNone(vision.match_target(hit, [hit]))
+            self.assertFalse(vision.in_catch_zone(hit))
+        for c in range(10):
+            near = _target(c, 660, 415, score=0.3)
+            far = _target(1, 640, 360, score=0.99)
+            self.assertIs(vision.select_target([*ignored, far, near]), near)
+
+    def test_pose_transitions_keep_species_separate(self) -> None:
+        self.assertEqual(vision.LANGOUSTINE, {5, 6})
+        self.assertEqual(vision.CLAWED_LOBSTER, {7, 8, 9})
+        self.assertEqual((vision.LANGOUSTINE_FRONT, vision.CLAWED_FRONT, vision.CLAWED_RAISED), (6, 8, 9))
+        for group in (vision.LANGOUSTINE, vision.CLAWED_LOBSTER):
+            for old in group:
+                for new in group:
+                    pose = _target(new, 650)
+                    others = [_target(c) for c in range(15) if c not in group]
+                    self.assertIs(vision.match_target(_target(old), [*others, pose]), pose)
+        self.assertIsNone(vision.match_target(_target(1), [_target(2)]))
+
+    def test_overlap_gate_then_nearest_center_with_bounded_motion(self) -> None:
+        previous = _target(7, size=100)
+        exact_gate = _target(8, 700, size=100)
+        below_gate = _target(8, 701, size=100)
+        tiny = _target(9, 645, size=20)
+        self.assertIs(vision.match_target(previous, [tiny, exact_gate]), exact_gate)
+        self.assertIs(vision.match_target(previous, [below_gate, tiny]), tiny)
+        shifted = _target(1, 690)
+        self.assertIs(vision.match_target(_target(1), [_target(1, 701), shifted]), shifted)
+        self.assertIsNone(vision.match_target(previous, [_target(8, 880)]))
+        self.assertIsNone(vision.match_target(previous, []))
+
+    def test_idle_shift_does_not_expand_tracking_radius(self) -> None:
+        previous = _target(0)
+        just_outside = _target(0, 705)
+        for shift in ((0.0, 0.0), (math.inf, 0.0), (0.0, math.nan)):
+            self.assertIsNone(vision.match_target(previous, [just_outside], expected_shift=shift))
+
+    def test_kalman_lead_intercept_tracks_moving_crab(self) -> None:
+        kf = vision.TargetKalman2D(600.0, 340.0)
+        for step in range(1, 7):
+            kf.predict(0.05)
+            kf.update(600.0 + step * 12.0, 340.0 - step * 3.0)  # +240 px/s right, -60 px/s up
+        vx, vy = kf.vel
+        self.assertGreater(vx, 150.0)
+        self.assertLess(vy, -25.0)
+        lx, ly = kf.lead_point(0.25)
+        self.assertGreater(lx, kf.pos[0] + 30.0)
+        self.assertLess(ly, kf.pos[1] - 5.0)
+        # Camera-moved update must re-anchor position WITHOUT spiking velocity to ±520 px/s!
+        kf_cam = vision.TargetKalman2D(640.0, 300.0)
+        kf_cam.predict(0.05)
+        kf_cam.update(420.0, 300.0, cam_moved=True)
+        self.assertAlmostEqual(kf_cam.pos[0], 420.0)
+        self.assertLess(abs(kf_cam.vel[0]), 5.0)
+        # Predictive clamp sweet-spot gate: holds off 1–2 frames for fast off-axis fleeing crab,
+        # fires immediately when centered/paused or prompt_streak >= 3.
+        self.assertFalse(
+            vision.is_clamp_sweet_spot(
+                (760.0, 370.0), (830.0, 340.0), feet_y=540.0, vel_xy=(320.0, -140.0), prompt_streak=1,
+            )
+        )
+        self.assertTrue(
+            vision.is_clamp_sweet_spot(
+                (650.0, 450.0), (670.0, 445.0), feet_y=540.0, vel_xy=(90.0, 40.0), prompt_streak=1,
+            )
+        )
+        self.assertTrue(
+            vision.is_clamp_sweet_spot(
+                (760.0, 370.0), (830.0, 340.0), feet_y=540.0, vel_xy=(320.0, -140.0), prompt_streak=3,
+            )
+        )
+        # Round 26 regression: body turned sideways (`body_aligned=False`) or crab 83px off-axis -> wait to align!
+        self.assertFalse(
+            vision.is_clamp_sweet_spot(
+                (557.0, 385.0), (557.0, 385.0), feet_y=540.0, vel_xy=(0.0, 0.0), prompt_streak=1, body_aligned=False,
+            )
+        )
+        self.assertFalse(
+            vision.is_clamp_sweet_spot(
+                (557.0, 385.0), (557.0, 385.0), feet_y=540.0, vel_xy=(0.0, 0.0), prompt_streak=1, body_aligned=True,
+            )
+        )
+
+    def test_pitch_coupled_steering_dampens_topdown_and_enables_arrival_strafe(self) -> None:
+        # Same close off-center target: full topdown (+540) damps violent angle and requests A/D strafe.
+        obl = vision.compute_chase_steering((760.0, 460.0), (760.0, 460.0), feet_y=540.0, chase_dy=0)
+        top = vision.compute_chase_steering((760.0, 460.0), (760.0, 460.0), feet_y=508.0, chase_dy=540)
+        self.assertLess(abs(top.angle_deg), abs(obl.angle_deg))
+        self.assertTrue(top.in_arrival)
+        self.assertEqual(top.strafe_dir, "right")
+        # 8-way WASD quantization: 0°=W, 45°=W+D, 90°=D, 135°=S+D, 180°=S, -45°=W+A, -90°=A, -135°=S+A!
+        self.assertEqual(vision.quantize_wasd_8way(0.0), ("forward",))
+        self.assertEqual(vision.quantize_wasd_8way(45.0), ("forward", "right"))
+        self.assertEqual(vision.quantize_wasd_8way(90.0), ("right",))
+        self.assertEqual(vision.quantize_wasd_8way(135.0), ("backward", "right"))
+        self.assertEqual(vision.quantize_wasd_8way(180.0), ("backward",))
+        self.assertEqual(vision.quantize_wasd_8way(-45.0), ("forward", "left"))
+        self.assertEqual(vision.quantize_wasd_8way(-90.0), ("left",))
+        self.assertEqual(vision.quantize_wasd_8way(-135.0), ("backward", "left"))
+        # Off-axis front-right crab emits W+D immediately alongside positive camera yaw!
+        diag = vision.compute_chase_steering((920.0, 380.0), (920.0, 380.0), feet_y=540.0, chase_dy=0)
+        self.assertEqual(diag.move_keys, ("forward", "right"))
+        self.assertGreater(diag.angle_deg, 10.0)
+
+    def test_reef_apf_avoidance_curves_away_from_blocking_reef_and_ignores_distant_reef(self) -> None:
+        # Reef centered slightly right of player lane -> repels LEFT (< 0).
+        deflect = vision.reef_apf_avoidance_deg([(590.0, 320.0, 740.0, 480.0)], feet_y=540.0)
+        self.assertLess(deflect, -10.0)
+        # Reef behind a closer crab is ignored so pursuit isn't disrupted.
+        ignored = vision.reef_apf_avoidance_deg(
+            [(590.0, 260.0, 740.0, 360.0)], feet_y=540.0, target_center=(650.0, 450.0),
+        )
+        self.assertEqual(ignored, 0.0)
+        # Side reef outside the player->lobster corridor must NEVER whip camera off target.
+        side_ignored = vision.reef_apf_avoidance_deg(
+            [(734.0, 233.0, 1075.0, 547.0)], feet_y=540.0, preferred_side=-1.0, target_center=(510.0, 195.0),
+        )
+        self.assertEqual(side_ignored, 0.0)
+        # Hard close-reef avoidance backs off + strafes around a wedged boulder away from deep sea!
+        m_sea_right = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
+        m_sea_right[:, 210:] = SEG_DEEP_OCEAN
+        wedged = vision.compute_reef_avoidance([(510.0, 260.0, 820.0, 520.0)], m_sea_right, "ccw")
+        self.assertTrue(wedged.active and wedged.detour_side == "left" and "backward" in wedged.walk_keys)
+        self.assertLess(wedged.yaw_deg, 0.0)
+        # Interrupted ReefOrbiter MUST enforce cooldown so it never re-orbits 7x on the same boulder!
+        orb = vision.ReefOrbiter(cooldown_s=16.0)
+        reef_det = BeachDetection(14, 0.90, (540.0, 220.0, 740.0, 430.0))
+        self.assertTrue(orb.maybe_start([reef_det], m_sea_right, "ccw", now=10.0))
+        orb.reset(10.8, apply_cooldown=False)
+        self.assertFalse(orb.maybe_start([reef_det], m_sea_right, "ccw", now=12.0))
+
+    def test_strict_target_priority_langoustine_over_clawed_over_small_and_preemption(self) -> None:
+        crab_near = _target(1, x=640, y=460, score=0.95)
+        urchin_near = _target(3, x=650, y=455, score=0.95)
+        clawed_mid = _target(7, x=520, y=300, score=0.80)
+        lang_far = _target(5, x=900, y=220, score=0.75)
+        # 海螯虾 (5) beats 螯龙虾 (7) even when farther away!
+        self.assertIs(vision.select_target([crab_near, clawed_mid, lang_far]), lang_far)
+        # 螯龙虾 (7) beats 蟹 (1) & 海胆 (3) even when farther away!
+        self.assertIs(vision.select_target([crab_near, urchin_near, clawed_mid]), clawed_mid)
+        # Mid-chase preemption: chasing crab -> preempted by clawed lobster or langoustine.
+        self.assertIs(vision.should_preempt_target(crab_near, [crab_near, clawed_mid]), clawed_mid)
+        self.assertIs(vision.should_preempt_target(clawed_mid, [clawed_mid, lang_far]), lang_far)
+        # Never preempt while already sneaking or inside Arrival catch ring.
+        self.assertIsNone(vision.should_preempt_target(crab_near, [crab_near, lang_far], in_arrival=True))
+        self.assertIsNone(vision.should_preempt_target(clawed_mid, [clawed_mid, lang_far], holding_sneak=True))
+        # Temporal debouncer rejects single-frame class flickers and confirms 2 consecutive hits.
+        db = vision.PreemptDebouncer(min_hits=2)
+        self.assertIsNone(db.confirm(clawed_mid))
+        self.assertIsNone(db.confirm(None))  # 1-frame flicker vanished -> reset!
+        self.assertIsNone(db.confirm(lang_far))
+        self.assertIs(db.confirm(lang_far), lang_far)
+
+    def test_pier_wall_ahead_blocks_forward_and_steers_inland_toward_ramp(self) -> None:
+        # CW shoreline (deep ocean left, sand right) with a wide stone pier wall spanning BOTH sides of avatar.
+        m = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
+        m[:54, :] = SEG_OTHER
+        m[54:, :95] = SEG_DEEP_OCEAN
+        m[54:, 230:] = SEG_BEACH_SAND
+        m[72:118, 92:232] = SEG_OTHER  # wide stone bridge railing across left + right wings
+        route = vision.plan_sand_edge_route(m, patrol_dir="cw")
+        assert route is not None
+        self.assertTrue(route.pier_wall_ahead)
+        self.assertFalse(route.forward_clear)
+        # CW has sand/ramp on RIGHT -> must steer RIGHT (+deg) inland onto dry sand!
+        self.assertGreaterEqual(route.bearing_deg, 30.0)
+
+        # Avatar head alone in the center column (x=138..182) must NEVER trigger pier_wall_ahead!
+        m_avatar = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
+        m_avatar[:54, :] = SEG_OTHER
+        m_avatar[54:, :95] = SEG_DEEP_OCEAN
+        m_avatar[54:, 200:] = SEG_BEACH_SAND
+        m_avatar[74:120, 140:180] = SEG_OTHER
+        open_route = vision.plan_sand_edge_route(m_avatar, patrol_dir="cw")
+        assert open_route is not None
+        self.assertFalse(open_route.pier_wall_ahead)
+        self.assertTrue(open_route.forward_clear)
+
+        # Dry sand + sunny inland grass (deep=0, on_shallows=False) must NEVER enter shoal_drift!
+        m_inland = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+        m_inland[110:, :] = SEG_BEACH_SAND
+        m_inland[70:110, 40:260] = SEG_SHALLOW_SHOAL  # noisy sunlit grass patch
+        self.assertIsNone(vision.plan_sand_edge_route(m_inland, patrol_dir="cw"))
+
+        # Wide dry sand with sunlit inland grass on LEFT and real deep ocean on RIGHT:
+        # disconnected grass must be rejected so CCW steers RIGHT (> 0 deg) toward real ocean!
+        m_grass_vs_sea = np.full((192, 320), SEG_BEACH_SAND, dtype=np.uint8)
+        m_grass_vs_sea[:54, :] = SEG_OTHER
+        m_grass_vs_sea[54:92, :135] = SEG_SHALLOW_SHOAL  # sunlit inland grass on left
+        m_grass_vs_sea[54:125, 265:] = SEG_DEEP_OCEAN    # real deep blue ocean on right
+        sea_route = vision.plan_sand_edge_route(m_grass_vs_sea, patrol_dir="ccw")
+        assert sea_route is not None
+        self.assertGreater(sea_route.bearing_deg, 0.0)
+
+    def test_coastal_seg_pier_mask_erases_wooden_planks_and_blocks_ahead(self) -> None:
+        from maapetit.agent.beachcombing.navigation import is_pier_blocking_oblique
+
+        # Simulated 1280x720 wooden pier ahead in oblique view (~180k ahead_px, ~20k near_feet_px).
+        pier_m = np.zeros((720, 1280), dtype=np.uint8)
+        pier_m[180:520, 260:1040] = 255
+        blocking, obs = is_pier_blocking_oblique(pier_m)
+        self.assertTrue(blocking and getattr(obs, "ahead_px", 0) >= 55000)
+
+        # Tiny distant bench patch (~10k px, near_feet=0) must NOT falsely block open beach!
+        bench_m = np.zeros((720, 1280), dtype=np.uint8)
+        bench_m[200:260, 900:1080] = 255
+        self.assertFalse(is_pier_blocking_oblique(bench_m)[0])
+
+        # Passing pier_mask + pier_ahead=True into plan_sand_edge_route blocks forward & steers inland (+deg in cw).
+        seg = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
+        seg[:54, :] = SEG_OTHER
+        seg[54:, :95] = SEG_DEEP_OCEAN
+        seg[54:, 150:] = SEG_BEACH_SAND  # wooden planks falsely painted as sand by beach_seg
+        route = vision.plan_sand_edge_route(seg, patrol_dir="cw", pier_mask=pier_m, pier_ahead=True)
+        assert route is not None
+        self.assertTrue(route.pier_wall_ahead)
+        self.assertFalse(route.forward_clear)
+        self.assertGreaterEqual(route.bearing_deg, 30.0)
+
+        # Closed-loop pier bypass pushes pier to seaward side, sprints past on sand, then rejoins shoreline.
+        from maapetit.agent.beachcombing.navigation import compute_pier_bypass_step
+        from maapetit.agent.coastal_ai import PierAbsent
+
+        step_turn = compute_pier_bypass_step(obs, "ccw", elapsed_s=0.5, clear_streak=0)
+        self.assertTrue(step_turn.active and step_turn.yaw_deg < 0.0 and not step_turn.walk_forward)
+        # Never spin in place indefinitely if standing ON the pier deck (elapsed >= 1.6s must walk forward).
+        step_walk = compute_pier_bypass_step(obs, "ccw", elapsed_s=2.0, clear_streak=0)
+        self.assertTrue(step_walk.active and step_walk.walk_forward)
+        # Never exit bypass prematurely after 0.5s just because turning left swung pier out of FOV!
+        step_hold = compute_pier_bypass_step(PierAbsent(), "ccw", elapsed_s=0.8, clear_streak=2)
+        self.assertTrue(step_hold.active and step_hold.walk_forward and not step_hold.rejoin_turn)
+        step_exit = compute_pier_bypass_step(PierAbsent(), "ccw", elapsed_s=3.5, clear_streak=2)
+        self.assertFalse(step_exit.active)
+        self.assertTrue(step_exit.rejoin_turn and step_exit.yaw_deg > 0.0)  # rejoin right toward sea!
+
+    def test_reef_orbiter_starts_on_prominent_reef_peeks_inward_and_enforces_cooldown(self) -> None:
+        from maapetit.agent.beachcombing.reef import ReefOrbiter
+
+        orb = ReefOrbiter(cooldown_s=14.0, max_duration_s=2.0)
+        reef = BeachDetection(14, 0.85, (560.0, 260.0, 720.0, 420.0))
+        seg = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
+        self.assertTrue(orb.maybe_start([reef], seg, "cw", now=10.0))
+        cmd = orb.step([reef], seg, now=10.2)
+        self.assertTrue(cmd.active)
+        self.assertIn("right", cmd.walk_keys)  # cw sand is on right -> orbit right
+        self.assertLess(cmd.yaw_deg, 0.0)      # moving right -> peek camera left toward rock!
+        # Finishes cleanly after max_duration_s and respects cooldown.
+        end_cmd = orb.step([reef], seg, now=12.5)
+        self.assertTrue(end_cmd.done)
+        self.assertFalse(orb.maybe_start([reef], seg, "cw", now=15.0))
+        self.assertTrue(orb.maybe_start([reef], seg, "cw", now=27.0))
+
+    def test_heading_tracker_counts_cw_ccw_laps_and_detects_post_chase_reversal(self) -> None:
+        from maapetit.agent.beachcombing.navigation import PatrolHeadingTracker
+
+        ht = PatrolHeadingTracker()
+        self.assertTrue(ht.lock("cw"))
+        ht.record_yaw(720, 8.0, in_patrol=True)   # +90 deg
+        ht.record_yaw(2160, 8.0, in_patrol=True)  # +270 deg -> total +360 deg = 1.0 lap
+        self.assertAlmostEqual(ht.patrol_yaw_deg, 360.0)
+        self.assertAlmostEqual(ht.estimated_laps, 1.0)
+        # CCW seg mask (sand left, shoal right) while locked CW -> reversal detected after 2 frames!
+        ccw_mask = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
+        ccw_mask[:54, :] = SEG_OTHER
+        ccw_mask[54:, :140] = SEG_BEACH_SAND
+        ht.arm_post_chase_check()
+        self.assertFalse(ht.check_reversed(ccw_mask))
+        self.assertTrue(ht.check_reversed(ccw_mask))
+        self.assertEqual(ht.reversals_corrected, 1)
+
+    def test_inland_dusk_grass_rejected_even_with_false_coastal_ocean_mask(self) -> None:
+        from maapetit.agent.beachcombing.navigation import (
+            infer_patrol_dir,
+            is_forward_ground_beach,
+            score_coastal_water_view,
+        )
+
+        # Round 23 regression: blue-green dusk inland grass (SEG_OTHER) falsely marked by coastal_seg ocean_mask
+        # must NEVER trigger deep_edge, shoal_drift, false CW/CCW reversal, or forward walking into grass!
+        grass = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+        grass[140:, 110:150] = SEG_BEACH_SAND
+        grass[70:115, 20:90] = SEG_SHALLOW_SHOAL  # noisy sunlit grass patch
+        fake_ocean = np.zeros((720, 1280), dtype=np.uint8)
+        fake_ocean[220:540, 80:460] = 255  # dusk grass false positive in coastal_seg
+        empty_pier = np.zeros((720, 1280), dtype=np.uint8)
+
+        self.assertIsNone(
+            vision.plan_sand_edge_route(grass, patrol_dir="cw", pier_mask=empty_pier, ocean_mask=fake_ocean)
+        )
+        self.assertIsNone(infer_patrol_dir(grass, ocean_mask=fake_ocean, strict=True))
+        self.assertFalse(is_forward_ground_beach(grass, ocean_mask=fake_ocean))
+        self.assertEqual(score_coastal_water_view(grass, ocean_mask=fake_ocean), 0)
+
+        # Conversely, real sunset ocean (beach_seg mislabels it as sand/shoal, 0% SEG_OTHER) IS fused cleanly!
+        sunset_shore = np.full((192, 320), SEG_BEACH_SAND, dtype=np.uint8)
+        sunset_shore[:54, :] = SEG_OTHER
+        sunset_shore[54:, :140] = SEG_SHALLOW_SHOAL
+        real_ocean = np.zeros((720, 1280), dtype=np.uint8)
+        real_ocean[210:680, :360] = 255  # left side is real sunset deep ocean (CW: sea left, sand right)
+        route = vision.plan_sand_edge_route(
+            sunset_shore, patrol_dir="cw", pier_mask=empty_pier, ocean_mask=real_ocean,
+        )
+        assert route is not None
+        self.assertFalse(route.pier_wall_ahead)
+        self.assertEqual(infer_patrol_dir(sunset_shore, ocean_mask=real_ocean, strict=True), "cw")
+        self.assertGreater(score_coastal_water_view(sunset_shore, ocean_mask=real_ocean), 5000)
+
+    def test_twilight_sand_healing_and_bottom_sand_border_preserve_shoreline_against_grass(self) -> None:
+        from maapetit.agent.beachcombing.navigation import heal_beach_seg_mask
+
+        # Round 24 regression: twilight purple beach flanked by green grass on left (x < 70)
+        # and shallow/deep ocean on right (x >= 220), with Swiss-cheese SEG_OTHER holes in the purple sand
+        # and a 10px white surf-foam strip (SEG_OTHER) at x=210..220.
+        seg = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+        seg[54:, 85:210] = SEG_OTHER       # purple sand mislabeled as SEG_OTHER
+        seg[80:186, 175:210] = SEG_BEACH_SAND  # confident seed strip along edge
+        seg[54:, 220:275] = SEG_SHALLOW_SHOAL
+        seg[54:, 275:] = SEG_DEEP_OCEAN
+
+        # Synthesize matching 720p BGR frame: green grass left, purple twilight sand middle, white foam, blue sea.
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        frame[:, :280] = (55, 115, 65)      # green inland grass (G - R = +50 -> excluded!)
+        frame[:, 280:840] = (135, 98, 108)  # twilight purple sand (R > G -> healed!)
+        frame[:, 840:880] = (230, 230, 230) # white surf foam (min >= 205 -> excluded!)
+        frame[:, 880:] = (210, 125, 60)     # blue ocean
+
+        healed = heal_beach_seg_mask(seg, frame)
+        # Purple sand holes healed while green grass stays 100% SEG_OTHER!
+        self.assertGreater(int(np.count_nonzero(healed == SEG_BEACH_SAND)), 12000)
+        self.assertTrue(np.all(healed[60:180, :65] == SEG_OTHER))
+
+        # Bottom-touching middle sand + per-point near_water shoreline extraction locks cleanly onto sand_edge!
+        route = vision.plan_sand_edge_route(healed, patrol_dir="ccw")
+        assert route is not None
+        self.assertEqual(route.mode, "sand_edge")
+        self.assertTrue(route.forward_clear)
+        self.assertGreater(route.bearing_deg, -15.0)
+        self.assertLess(route.bearing_deg, 50.0)
+
+    def test_coastal_path_memory_tracks_odometry_detour_heading_and_loop_traps(self) -> None:
+        from maapetit.agent.beachcombing.path_memory import CoastalPathMemory
+
+        pm = CoastalPathMemory()
+        pm.record_yaw(20.0)
+        pm.record_cruising_heading()
+        self.assertAlmostEqual(pm.cruise_heading_deg or 0.0, 20.0)
+
+        # Pier bypass turns -90° left (heading -> -70°): detour_rejoin_yaw_deg restores exact +90° back to 20°!
+        pm.begin_detour()
+        pm.record_yaw(-90.0)
+        rejoin = pm.detour_rejoin_yaw_deg()
+        assert rejoin is not None
+        self.assertAlmostEqual(rejoin, 90.0, places=1)
+        pm.finish_detour(now=10.0, grace_s=3.0)
+        self.assertTrue(pm.detour_grace_active(11.5))
+        self.assertFalse(pm.detour_grace_active(13.5))
+
+        # Reef obstacle memory commits to ONE side near the boulder & detects 3 hits at the same spot!
+        pm.mark_obstacle("reef", commit_side="left", now=14.0)
+        self.assertEqual(pm.committed_side_near(15.0, kind="reef"), "left")
+        pm.mark_obstacle("reversal", commit_side="left", now=16.0, ahead_dist=0.5)
+        pm.mark_obstacle("reef", commit_side="left", now=18.0)
+        self.assertTrue(pm.is_loop_trapped(19.0))
+        pm.mark_loop_escape(19.0)
+        self.assertEqual(pm.loop_escapes, 1)
+        self.assertFalse(pm.is_loop_trapped(20.0))  # cooldown + cleared spot
+
+        # compute_reef_avoidance respects forced_side and caps outward yaw against yaw_from_cruise_deg!
+        capped = vision.compute_reef_avoidance(
+            [(510.0, 260.0, 820.0, 520.0)],
+            None,
+            "ccw",
+            forced_side="left",
+            yaw_from_cruise_deg=-45.0,
+        )
+        self.assertTrue(capped.active and capped.detour_side == "left")
+        self.assertGreaterEqual(capped.yaw_deg, -3.5)  # capped so |yaw_from_cruise + yaw| <= 48°!
+
+        # Odometry loop detection: walking back-and-forth (>= 4.8 walked, < 1.9 net) flags loop trap!
+        pm2 = CoastalPathMemory()
+        t = 0.0
+        for step in range(18):
+            t += 0.5
+            pm2.step_motion(("forward",) if step % 4 < 2 else ("backward",), t, sprinting=True, phase="patrol")
+        self.assertGreater(pm2.total_distance, 5.0)
+        self.assertTrue(pm2.is_loop_trapped(t))

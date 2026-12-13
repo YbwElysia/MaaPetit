@@ -67,7 +67,9 @@ export function HarvestSessionList({
             <div key={sess.session_id} className="px-4 py-3 text-xs space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="mp-pill mp-pill-accent">常驻统计</span>
+                  <span className="mp-pill mp-pill-accent">
+                    {sess.mode === 'beachcombing' ? '自动赶海' : '常驻统计'}
+                  </span>
                   <span className={clsx('mp-pill', statusClass)}>{statusLabel}</span>
                   <span className="inline-flex items-center gap-1 font-mono text-text-muted tabular-nums">
                     <Clock className="h-3 w-3" />

@@ -61,6 +61,22 @@
       ]
     },
     {
+      "name": "Beachcombing",
+      "label": "$preset.Beachcombing.label",
+      "description": "$preset.Beachcombing.description",
+      "icon": "Shell",
+      "task": [
+        {
+          "name": "beachcombing",
+          "enabled": true
+        },
+        {
+          "name": "close_game",
+          "enabled": false
+        }
+      ]
+    },
+    {
       "name": "AutoCook",
       "label": "$preset.AutoCook.label",
       "description": "$preset.AutoCook.description",

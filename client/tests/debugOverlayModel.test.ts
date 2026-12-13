@@ -10,6 +10,7 @@ import {
   classifyReelLineBadge,
   filterVisibleLogs,
   formatDebugTimeLabel,
+  formatFishingModeLabel,
   normalizeIncomingLog,
   type DebugTelemetryState,
 } from '@/utils/debugOverlayModel';
@@ -182,5 +183,6 @@ describe('debugOverlayModel', () => {
     expect(snap).toContain('line=red_danger');
     expect(snap).toContain('lmb=RELEASE');
     expect(snap).toContain('[18:26:00.100][DETAIL] 红线控线 #2');
+    expect(formatFishingModeLabel('beachcombing')).toBe('自动赶海');
   });
 });

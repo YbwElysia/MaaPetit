@@ -160,6 +160,9 @@ export function TaskMedallion({
   if (lower.includes('fish')) {
     bundledIconSrc = GAME_ICONS.fish;
     fallback = <Fish className={clsx(lucideCls, 'text-accent')} />;
+  } else if (lower.includes('beach') || lower.includes('shore')) {
+    bundledIconSrc = GAME_ICONS.shell;
+    fallback = <Compass className={clsx(lucideCls, 'text-accent')} />;
   } else if (lower.includes('cook')) {
     bundledIconSrc = GAME_ICONS.dish;
     fallback = <ChefHat className={clsx(lucideCls, 'text-accent')} />;

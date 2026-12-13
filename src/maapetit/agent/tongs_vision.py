@@ -24,23 +24,29 @@ from maapetit.agent.daily.runtime import RESOURCE
 CATCH_SEARCH_ROI = (240, 100, 800, 460)
 
 # Verified on 32 real screenshots: true match >= 0.99, cross-tool ~0.75, background <= 0.46.
+# Ordered native 1.00x first so early-exit returns immediately on standard 720p captures.
 CATCH_ICON_THRESHOLD = 0.82
-CATCH_SCALES = (0.82, 0.90, 1.00, 1.10, 1.18)
+CATCH_SCALES = (1.00, 0.90, 1.10, 0.82, 1.18)
+CATCH_FAST_ROI = (430, 140, 420, 310)
 
 _YELLOW_LOWER = np.array([18, 110, 160], dtype=np.uint8)
 _YELLOW_UPPER = np.array([35, 255, 255], dtype=np.uint8)
 
 
-def extract_yellow_catch_candidates(frame: Frame) -> list[tuple[int, int, int, int]]:
-    """Extract padded candidate boxes inside `CATCH_SEARCH_ROI` at half resolution (4x faster).
+def extract_yellow_catch_candidates(
+    frame: Frame,
+    *,
+    roi: tuple[int, int, int, int] = CATCH_SEARCH_ROI,
+) -> list[tuple[int, int, int, int]]:
+    """Extract padded candidate boxes inside `roi` at half resolution (4x faster).
 
-    Returns coordinates `(px0, py0, px1, py1)` relative to `CATCH_SEARCH_ROI` so multiple
+    Returns coordinates `(px0, py0, px1, py1)` relative to `roi` so multiple
     detectors (`TongsVision`, `BugNetVision`) can share a single HSV + connected-components
     pass per frame.
     """
     if frame.ndim != 3:
         return []
-    rx, ry, rw, rh = CATCH_SEARCH_ROI
+    rx, ry, rw, rh = roi
     if frame.shape[0] < ry + rh or frame.shape[1] < rx + rw:
         return []
     half = frame[ry : ry + rh : 2, rx : rx + rw : 2]
@@ -110,22 +116,25 @@ class ToolCatchVision:
         frame: Frame,
         *,
         candidates: list[tuple[int, int, int, int]] | None = None,
+        roi: tuple[int, int, int, int] = CATCH_SEARCH_ROI,
+        fast: bool = False,
     ) -> CatchHit | None:
-        """Detect the yellow teardrop catch-ready icon in the central screen."""
+        """Detect the yellow teardrop catch-ready icon in the central screen (early-exits on match)."""
         if not self._catch_templates or frame.ndim != 3:
             return None
-        rx, ry, rw, rh = CATCH_SEARCH_ROI
+        rx, ry, rw, rh = roi
         if frame.shape[0] < ry + rh or frame.shape[1] < rx + rw:
             return None
-        boxes = extract_yellow_catch_candidates(frame) if candidates is None else candidates
+        boxes = extract_yellow_catch_candidates(frame, roi=roi) if candidates is None else candidates
         if not boxes:
             return None
         crop = frame[ry : ry + rh, rx : rx + rw]
+        templates = self._catch_templates[:3] if fast else self._catch_templates
         best_score = 0.0
 
         for px0, py0, px1, py1 in boxes:
             sub = crop[py0:py1, px0:px1]
-            for tpl_bgr, tpl_mask in self._catch_templates:
+            for tpl_bgr, tpl_mask in templates:
                 sh, sw = tpl_bgr.shape[:2]
                 if sub.shape[0] < sh or sub.shape[1] < sw:
                     continue
@@ -134,6 +143,8 @@ class ToolCatchVision:
                 if not np.isfinite(max_val):
                     continue
                 score = float(max_val)
+                if score >= CATCH_ICON_THRESHOLD:
+                    return CatchHit(icon_score=score)
                 if score > best_score:
                     best_score = score
 

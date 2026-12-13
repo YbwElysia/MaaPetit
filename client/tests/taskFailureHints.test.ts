@@ -19,6 +19,9 @@ describe('buildTaskFailureHint', () => {
     expect(buildTaskFailureHint({ entryName: 'fishing_spot', taskLabel: '钓鱼' })).toBe(
       'taskRuntime.failureHints.fishing_spot',
     );
+    expect(buildTaskFailureHint({ entryName: 'beachcombing', taskLabel: '海岸巡逻自动赶海' })).toBe(
+      'taskRuntime.failureHints.beachcombing',
+    );
   });
 
   it('未识别或缺失入口返回 null', () => {
