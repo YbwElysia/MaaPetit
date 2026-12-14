@@ -65,7 +65,8 @@ export type PageView =
   | 'neighbor'
   | 'creature'
   | 'starsea'
-  | 'assist';
+  | 'assist'
+  | 'album';
 
 // 定时执行状态信息
 export interface ScheduleExecutionInfo {
@@ -425,7 +426,7 @@ export interface AppState {
       cachedWlrootsSockets: string[];
       cachedGamescopeInstances: GamescopeInstance[];
     },
-    options?: { skipRunningState?: boolean },
+    options?: { skipRunningState?: boolean; skipRunningFor?: ReadonlySet<string> },
   ) => void;
 
   // 右侧面板折叠状态
@@ -477,6 +478,10 @@ export interface AppState {
   // 快捷键设置
   hotkeys: HotkeySettings;
   setHotkeys: (hotkeys: HotkeySettings) => void;
+
+  // 独立透明悬浮小地图配置
+  minimapSettings: import('../windows/minimapTypes').MinimapSettings;
+  updateMinimapSettings: (patch: Partial<import('../windows/minimapTypes').MinimapSettings>) => void;
 
   // 全局快捷键注册失败信息（不落盘，仅本次运行）
   globalHotkeyError: GlobalHotkeyError | null;

@@ -620,6 +620,22 @@ export const useAppStore = create<AppState>()(
     },
     setHotkeys: (hotkeys) => set({ hotkeys }),
 
+    // 独立透明悬浮小地图配置
+    minimapSettings: {
+      enabled: false,
+      autoShow: true,
+      width: 300,
+      height: 300,
+      opacity: 0.88,
+      viewMode: 'follow',
+      zoom: 1.5,
+      editHotkey: 'Alt+Shift+M',
+      windowMode: 'overlay',
+      allowCapture: false,
+    },
+    updateMinimapSettings: (patch) =>
+      set((state) => ({ minimapSettings: { ...state.minimapSettings, ...patch } })),
+
     // 全局快捷键注册失败信息（不落盘，仅本次运行）
     globalHotkeyError: null,
     setGlobalHotkeyError: (err) => set({ globalHotkeyError: err }),
@@ -1704,6 +1720,19 @@ export const useAppStore = create<AppState>()(
         autoRunOnLaunch: config.settings.autoRunOnLaunch ?? false,
         autoStartRemovedInstanceName: config.settings.autoStartRemovedInstanceName,
         minimizeToTray: config.settings.minimizeToTray ?? false,
+        minimapSettings: {
+          enabled: false,
+          autoShow: true,
+          width: 300,
+          height: 300,
+          opacity: 0.88,
+          viewMode: 'follow',
+          zoom: 1.5,
+          editHotkey: 'Alt+Shift+M',
+          windowMode: 'overlay',
+          allowCapture: false,
+          ...(config.settings.minimap ?? {}),
+        },
         releaseWindowWhenIdle: config.settings.releaseWindowWhenIdle ?? true,
         hdrCaptureMode: normalizeHdrCaptureMode(config.settings.hdrCaptureMode),
         hdrBrightness: clampHdrBrightness(config.settings.hdrBrightness),
@@ -2024,7 +2053,7 @@ export const useAppStore = create<AppState>()(
     // 返回 false）。任务相关事件和初始化恢复时不传此选项，以后端为准。
     restoreBackendStates: (states, options) =>
       set((currentState) => {
-        const skipRunning = options?.skipRunningState ?? false;
+        const skipRunning = (id: string) => options?.skipRunningState || options?.skipRunningFor?.has(id);
         const connectionStatus: Record<string, ConnectionStatus> = {};
         const resourceLoaded: Record<string, boolean> = {};
         const taskStatus: Record<string, TaskStatus | null> = {};
@@ -2038,7 +2067,7 @@ export const useAppStore = create<AppState>()(
         const mappedInstances = currentState.instances.map((instance) => {
           const backendState = states.instances[instance.id];
           if (backendState) {
-            const isRunning = skipRunning ? instance.isRunning : backendState.isRunning;
+            const isRunning = skipRunning(instance.id) ? instance.isRunning : backendState.isRunning;
             if (isRunning !== instance.isRunning) {
               instancesChanged = true;
               return { ...instance, isRunning };
@@ -2073,7 +2102,7 @@ export const useAppStore = create<AppState>()(
             instanceCurrentTaskIndex[instanceId] = trs.currentTaskIndex ?? 0;
 
             // 映射 overall_status → instanceTaskStatus
-            if (skipRunning) {
+            if (skipRunning(instanceId)) {
               const existing = currentState.instanceTaskStatus[instanceId];
               if (existing) {
                 taskStatus[instanceId] = existing;
@@ -2915,6 +2944,7 @@ function generateConfig(): MxuConfig {
             : serializeExternalNotificationSettings(state.externalNotification),
           preActionConnectDelaySec: state.preActionConnectDelaySec,
           hotkeys: state.hotkeys,
+          minimap: state.minimapSettings,
         },
         customAccents: ba?.customAccents ?? state.customAccents,
       };
@@ -3096,6 +3126,7 @@ useAppStore.subscribe(
       preflightAcks: state.preflightAcks,
       externalNotification: state.externalNotification,
       hotkeys: state.hotkeys,
+      minimapSettings: state.minimapSettings,
       recentlyClosed: state.recentlyClosed,
       newTaskNames: state.newTaskNames,
       presetInitialized: state.presetInitialized,

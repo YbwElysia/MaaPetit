@@ -32,7 +32,9 @@ from maapetit.agent import debug_hud
 from maapetit.agent.claim_assist import (
     CollectionAssistVision,
     HudFootprintsClaimState,
+    is_scheduled_footprints_claim_due,
     maybe_claim_hud_footprints,
+    warn_if_invalid_scheduled_footprints_time,
 )
 from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.coastal_ai import get_fish_detector
@@ -83,6 +85,7 @@ from maapetit.agent.fishing_vision import (
     CENTER_TOAST_ROI,
     MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS,
     FishingVision,
+    detect_incoming_call_popup,
     dismiss_fishing_blocking_popup,
     ensure_fishing_rod_equipped,
     finish_catch_dialogue,
@@ -91,10 +94,12 @@ from maapetit.agent.fishing_vision import (
     inspect_catch_toast_rarity,
     is_cast_line_active,
     is_idle_hud,
+    is_map_overlay_frame,
     make_idle_hud_ready_fn,
     make_pre_eat_ready_fn,
     radiant_screenshot_dir,
     recognize_catch_info,
+    recover_unknown_fishing_overlay,
     retract_cast_and_wait,
     retract_if_line_still_active,
     run_reel_loop,
@@ -245,6 +250,22 @@ class _SessionCounters:
     timeouts: int = 0
     stop_reason: str = ""
     telemetry_stop_reason: str = ""
+    post_eat_grace_until: float = 0.0
+
+
+@dataclass
+class _PatrolPopupState:
+    """Per-session popup and HUD-occlusion guard state aligned with coastal patrol."""
+
+    consecutive_skip_ticks: int = 0
+    dialogue_recovery_failures: int = 0
+    last_incoming_call_check_at: float = -999.0
+    next_social_popup_check_at: float = -999.0
+    blurred_rod_occluded_streak: int = 0
+    next_blurred_recovery_at: float = -999.0
+    hidden_hud_miss_streak: int = 0
+    hidden_hud_diag_logged: bool = False
+    retract_attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -1151,6 +1172,7 @@ def _fish_confirmed_target(
                 counters.stop_reason = "体力耗尽"
                 return _FishAttemptOutcome("stop")
             counters.eats += eat_res.eaten
+            counters.post_eat_grace_until = task_time.monotonic() + 5.0
             runtime.log("体力已恢复，原地重新确认刚才的鱼影。", detail=True)
             refreshed = reacquire_nearby_fish(runtime, cur_target, _retry_candidates)
             if refreshed is None:
@@ -1198,6 +1220,8 @@ def _fish_confirmed_target(
             if footprints_vision is not None and not runtime.stopped:
                 cap = runtime.capture()
                 if cap is not None:
+                    acct: object = getattr(stats_tracker, "account_key", None)
+                    fp_account = acct if (isinstance(acct, str) and acct and acct != "default") else None
                     maybe_claim_hud_footprints(
                         runtime,
                         cap,
@@ -1205,6 +1229,7 @@ def _fish_confirmed_target(
                         footprints_state,
                         adapter=adapter,
                         now_fn=task_time.monotonic,
+                        account_key=fp_account,
                     )
             return _FishAttemptOutcome("caught")
 
@@ -1246,6 +1271,198 @@ def _fish_confirmed_target(
         return _FishAttemptOutcome("miss")
 
 
+def _dismiss_stuck_map_overlay(runtime: Runtime, frame: Frame) -> bool:
+    """Close an accidentally lingering `M` world map safely: press `M` first, click close only if OCR re-confirms."""
+    if not is_map_overlay_frame(frame):
+        return False
+    from maapetit.agent.navigation.beacon_nav import MAP_CLOSE_PT, VK_M, _is_map_open
+
+    if not _is_map_open(runtime, frame):
+        return False
+    runtime.log("检测到 M 地图意外滞留（OCR 二次确认），优先按 M 键关闭恢复巡逻。", detail=True)
+    runtime.press_key(VK_M, post_delay=0.38)
+    if not runtime.stopped:
+        after_m = runtime.capture()
+        if after_m is not None and _is_map_open(runtime, after_m):
+            runtime.click(MAP_CLOSE_PT[0], MAP_CLOSE_PT[1], post_delay=0.32)
+    return True
+
+
+def _is_blurred_rod_occluded(f_vision: FishingVision, frame: Frame) -> bool:
+    """Detect translucent/blurred modals (e.g. monthly/season card) where Tab stays visible while the rod icon disappears."""
+    return (
+        bool(getattr(f_vision, "tool_tab_ready", False))
+        and bool(getattr(f_vision, "rod_action_ready", False))
+        and f_vision.is_tool_visible(frame)
+        and not f_vision.is_fishing_rod_equipped(frame)
+    )
+
+
+def _reset_patrol_after_overlay(
+    patrol: _ContinuousLinePatrol,
+    popup_state: _PatrolPopupState,
+) -> None:
+    patrol.missing_ticks = 0
+    patrol.dead_end_ticks = 0
+    popup_state.consecutive_skip_ticks = 0
+    popup_state.dialogue_recovery_failures = 0
+    popup_state.blurred_rod_occluded_streak = 0
+    popup_state.hidden_hud_miss_streak = 0
+    popup_state.hidden_hud_diag_logged = False
+    popup_state.retract_attempts = 0
+
+
+def _recover_stuck_hidden_hud(
+    runtime: Runtime,
+    adapter: ForegroundInput,
+    patrol: _ContinuousLinePatrol,
+    frame: Frame,
+    *,
+    f_vision: FishingVision,
+    net_guard: NetworkReconnectGuard,
+    counters: _SessionCounters,
+    skip_zones: list[SkipZone],
+    state: _PatrolPopupState,
+    include_blurred_occlusion: bool = False,
+) -> tuple[
+    Literal["continue", "stopped", "rod_equip_failed", "network_disconnected", "overlay_blocked"],
+    Frame,
+]:
+    """Run force-OCR network check + full-screen unknown-overlay recovery, converging to `overlay_blocked` on failure."""
+    state.hidden_hud_diag_logged = True
+    fallback_net = net_guard.check_and_recover(
+        runtime,
+        frame,
+        fishing_vision=f_vision,
+        adapter=adapter,
+        force_ocr=True,
+        dismiss_overlay_fn=lambda img: bool(
+            dismiss_fishing_blocking_popup(
+                runtime, img, defer_monthly_card_with_skip=True
+            )[0]
+        ),
+    )
+    match fallback_net:
+        case NetworkFatal(message=msg):
+            counters.stop_reason = msg
+            counters.telemetry_stop_reason = "network_disconnected"
+            return ("network_disconnected", frame)
+        case NetworkStopped():
+            counters.stop_reason = "手动停止"
+            return ("stopped", frame)
+        case NetworkRecovered() | NetworkOk() if runtime.stopped:
+            counters.stop_reason = "手动停止"
+            return ("stopped", frame)
+        case NetworkRecovered():
+            if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
+                return ("rod_equip_failed", frame)
+            patrol.restore_pitch_quick(runtime, adapter)
+            _reset_patrol_after_overlay(patrol, state)
+            skip_zones.clear()
+            return ("continue", frame)
+        case NetworkOk():
+            pass
+        case _ as unreachable:
+            assert_never(unreachable)
+    if callable(getattr(runtime, "diagnostic", None)):
+        runtime.diagnostic("inland_hidden_hud_stuck", "主界面工具栏持续被未知界面遮挡")
+    recovered = recover_unknown_fishing_overlay(
+        runtime,
+        frame,
+        is_blocked=lambda img: (
+            not is_cast_line_active(f_vision, img)
+            and (
+                not is_idle_hud(f_vision, img)
+                or (include_blurred_occlusion and _is_blurred_rod_occluded(f_vision, img))
+            )
+        ),
+    )
+    if runtime.stopped:
+        counters.stop_reason = "手动停止"
+        return ("stopped", frame)
+    if not recovered:
+        counters.stop_reason = "页面被阻挡,无法继续运行"
+        counters.telemetry_stop_reason = "overlay_blocked"
+        runtime.log(counters.stop_reason)
+        return ("overlay_blocked", frame)
+    patrol.restore_pitch_quick(runtime, adapter)
+    _reset_patrol_after_overlay(patrol, state)
+    runtime.log("界面已恢复，继续鱼塘巡逻。", detail=True)
+    after_rec = runtime.capture()
+    return ("continue", after_rec if after_rec is not None else frame)
+
+
+def _clear_startup_blocking_popup(
+    runtime: Runtime,
+    f_vision: FishingVision,
+    *,
+    allow_blurred_rod_hint: bool = False,
+) -> bool:
+    """Clear incoming calls, stuck map, or daily card/guide popups before startup scan or rod-equip retry."""
+    if runtime.stopped or not callable(getattr(runtime, "capture", None)):
+        return False
+    init_frame = runtime.capture()
+    if init_frame is None:
+        return False
+    cleared_any = False
+
+    call_xy = detect_incoming_call_popup(init_frame)
+    if call_xy is not None and not runtime.stopped:
+        runtime.log("寻线前检测到友邻来电，挂断后重新获取游戏画面。")
+        runtime.click(call_xy[0], call_xy[1], post_delay=0.45, hold_alt=True)
+        if runtime.stopped:
+            return True
+        cleared_any = True
+        nxt = runtime.capture()
+        if nxt is not None:
+            init_frame = nxt
+
+    if _dismiss_stuck_map_overlay(runtime, init_frame):
+        if runtime.stopped:
+            return True
+        cleared_any = True
+        nxt = runtime.capture()
+        if nxt is not None:
+            init_frame = nxt
+
+    hud_checkable = bool(getattr(f_vision, "tool_tab_ready", False)) or bool(
+        getattr(f_vision, "rod_action_ready", False)
+    )
+    blurred_hint = allow_blurred_rod_hint and _is_blurred_rod_occluded(f_vision, init_frame)
+    if (
+        has_fishing_blocking_popup_cue(init_frame)
+        or (hud_checkable and not is_idle_hud(f_vision, init_frame))
+        or blurred_hint
+    ):
+        cleared, refreshed = dismiss_fishing_blocking_popup(
+            runtime, init_frame, defer_monthly_card_with_skip=True
+        )
+        latest = refreshed if refreshed is not None else init_frame
+        if runtime.stopped:
+            return True
+        if cleared:
+            return True
+        still_blocked = hud_checkable and (
+            not is_idle_hud(f_vision, latest)
+            or (allow_blurred_rod_hint and _is_blurred_rod_occluded(f_vision, latest))
+        )
+        if still_blocked and not is_cast_line_active(f_vision, latest):
+            recovered = recover_unknown_fishing_overlay(
+                runtime,
+                latest,
+                is_blocked=lambda img: (
+                    not is_cast_line_active(f_vision, img)
+                    and (
+                        not is_idle_hud(f_vision, img)
+                        or (allow_blurred_rod_hint and _is_blurred_rod_occluded(f_vision, img))
+                    )
+                ),
+            )
+            if recovered:
+                return True
+    return cleared_any
+
+
 def _guard_patrol_frame(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -1259,8 +1476,14 @@ def _guard_patrol_frame(
     counters: _SessionCounters,
     skip_zones: list[SkipZone],
     auto_eat: bool,
-) -> tuple[Literal["ok", "continue", "stop", "stopped", "rod_equip_failed", "network_disconnected"], Frame]:
+    popup_state: _PatrolPopupState | None = None,
+) -> tuple[
+    Literal["ok", "continue", "stop", "stopped", "rod_equip_failed", "network_disconnected", "overlay_blocked"],
+    Frame,
+]:
     """Handle network reconnect, dialogue/popups, vitality limit, and stamina checks on one patrol frame."""
+    state = popup_state if popup_state is not None else _PatrolPopupState()
+
     net_res = check_network_guard(net_guard, runtime, frame, f_vision, adapter)
     match net_res:
         case NetworkOk():
@@ -1270,10 +1493,12 @@ def _guard_patrol_frame(
             if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
                 return ("rod_equip_failed", frame)
             patrol.restore_pitch_quick(runtime, adapter)
+            _reset_patrol_after_overlay(patrol, state)
             skip_zones.clear()
             return ("continue", frame)
         case NetworkFatal(message=msg):
             counters.stop_reason = msg
+            counters.telemetry_stop_reason = "network_disconnected"
             return ("network_disconnected", frame)
         case NetworkStopped():
             counters.stop_reason = "手动停止"
@@ -1281,28 +1506,217 @@ def _guard_patrol_frame(
         case _ as unreachable:
             assert_never(unreachable)
 
+    now = task_time.monotonic()
+    hud_checkable = f_vision.tool_tab_ready or f_vision.rod_action_ready
     d_hit = detector.detect(frame)
     if d_hit is not None:
         patrol.stop_walk(adapter)
+        patrol.sync_sprint(runtime, adapter, frame, now, want=False)
         if d_hit.kind == "choice" and dismiss_overeat_confirm(runtime, frame):
+            _reset_patrol_after_overlay(patrol, state)
             refreshed = runtime.capture()
-        else:
-            runtime.press_key("skip", post_delay=0.45)
-            refreshed = runtime.capture()
+            return ("continue", refreshed if refreshed is not None else frame)
+        state.consecutive_skip_ticks += 1
+        if state.consecutive_skip_ticks >= 3 and state.consecutive_skip_ticks % 3 == 0:
+            # Throttled every 3rd skip tick: if repeated skip keys didn't clear the overlay
+            # (e.g. warm-colored monthly/season card modal falsely matching DialogueDetector),
+            # attempt full blocking-popup dismissal instead of looping the skip key forever.
+            cleared_d, after_d = dismiss_fishing_blocking_popup(
+                runtime, frame, defer_monthly_card_with_skip=True
+            )
+            after_frame = after_d if after_d is not None else frame
+            if runtime.stopped:
+                counters.stop_reason = "手动停止"
+                return ("stopped", after_frame)
+            if cleared_d:
+                _reset_patrol_after_overlay(patrol, state)
+                patrol.restore_pitch_quick(runtime, adapter)
+                return ("continue", after_frame)
+            if (
+                state.consecutive_skip_ticks >= 6
+                and state.consecutive_skip_ticks % 6 == 0
+                and hud_checkable
+                and (
+                    not is_idle_hud(f_vision, after_frame)
+                    or _is_blurred_rod_occluded(f_vision, after_frame)
+                )
+                and not is_cast_line_active(f_vision, after_frame)
+            ):
+                if state.dialogue_recovery_failures >= 1:
+                    # 2nd consecutive full-screen recovery failure (12 skip ticks with HUD still
+                    # blocked): run force-OCR network check + final recovery and converge to
+                    # `overlay_blocked` so unrecoverable risky modals never loop `skip` forever.
+                    return _recover_stuck_hidden_hud(
+                        runtime,
+                        adapter,
+                        patrol,
+                        after_frame,
+                        f_vision=f_vision,
+                        net_guard=net_guard,
+                        counters=counters,
+                        skip_zones=skip_zones,
+                        state=state,
+                        include_blurred_occlusion=True,
+                    )
+                recovered_d = recover_unknown_fishing_overlay(
+                    runtime,
+                    after_frame,
+                    is_blocked=lambda img: (
+                        not is_cast_line_active(f_vision, img)
+                        and (
+                            not is_idle_hud(f_vision, img)
+                            or _is_blurred_rod_occluded(f_vision, img)
+                        )
+                    ),
+                )
+                if runtime.stopped:
+                    counters.stop_reason = "手动停止"
+                    return ("stopped", after_frame)
+                if recovered_d:
+                    _reset_patrol_after_overlay(patrol, state)
+                    patrol.restore_pitch_quick(runtime, adapter)
+                    runtime.log("界面已恢复，继续鱼塘巡逻。", detail=True)
+                    refreshed = runtime.capture()
+                    return ("continue", refreshed if refreshed is not None else after_frame)
+                state.dialogue_recovery_failures += 1
+        runtime.press_key("skip", post_delay=0.45)
+        refreshed = runtime.capture()
         return ("continue", refreshed if refreshed is not None else frame)
+    state.consecutive_skip_ticks = 0
+    state.dialogue_recovery_failures = 0
 
-    if (
-        (
-            (f_vision.tool_tab_ready or f_vision.rod_action_ready)
-            and not is_idle_hud(f_vision, frame)
-            and not is_cast_line_active(f_vision, frame)
-        )
-        or has_fishing_blocking_popup_cue(frame)
-    ):
+    # Auto-dismiss top-right incoming friend-call capsule (1.5s throttled, <0.1ms OpenCV).
+    if (now - state.last_incoming_call_check_at) >= 1.5:
+        state.last_incoming_call_check_at = now
+        call_xy = detect_incoming_call_popup(frame)
+        if call_xy is not None:
+            patrol.stop_walk(adapter)
+            patrol.sync_sprint(runtime, adapter, frame, now, want=False)
+            runtime.log("检测到右上角「友邻来电」弹窗，自动按住 Alt 点击挂断恢复巡逻。")
+            runtime.click(call_xy[0], call_xy[1], post_delay=0.45, hold_alt=True)
+            if runtime.stopped:
+                counters.stop_reason = "手动停止"
+                return ("stopped", frame)
+            patrol.restore_pitch_quick(runtime, adapter)
+            _reset_patrol_after_overlay(patrol, state)
+            refreshed = runtime.capture()
+            return ("continue", refreshed if refreshed is not None else frame)
+
+    # Guard against blocking popups (06:00 monthly/season card, stacked guide, reward, friend
+    # summary, overeat confirm) or lingering cast line BEFORE checking hunger HUD / white line.
+    popup_hint = now >= state.next_social_popup_check_at and has_fishing_blocking_popup_cue(frame)
+    if _is_blurred_rod_occluded(f_vision, frame):
+        state.blurred_rod_occluded_streak += 1
+    else:
+        state.blurred_rod_occluded_streak = 0
+    blurred_modal_hint = state.blurred_rod_occluded_streak >= 4
+
+    if (hud_checkable and not is_idle_hud(f_vision, frame)) or popup_hint or blurred_modal_hint:
+        patrol.sync_sprint(runtime, adapter, frame, now, want=False)
         patrol.stop_walk(adapter)
-        cleared, refreshed = dismiss_fishing_blocking_popup(runtime, frame)
-        if cleared and refreshed is not None:
-            frame = refreshed
+        runtime.sleep(0.22)
+        if runtime.stopped:
+            counters.stop_reason = "手动停止"
+            return ("stopped", frame)
+        rechk = runtime.capture()
+        if rechk is None:
+            return ("continue", frame)
+        if _dismiss_stuck_map_overlay(runtime, rechk):
+            _reset_patrol_after_overlay(patrol, state)
+            return ("continue", rechk)
+        if detector.detect(rechk) is not None:
+            return ("continue", rechk)
+        rechk_popup = now >= state.next_social_popup_check_at and has_fishing_blocking_popup_cue(rechk)
+        if (hud_checkable and not is_idle_hud(f_vision, rechk)) or rechk_popup or blurred_modal_hint:
+            cleared, refreshed = dismiss_fishing_blocking_popup(
+                runtime, rechk, defer_monthly_card_with_skip=True
+            )
+            if refreshed is not None:
+                rechk = refreshed
+            if runtime.stopped:
+                counters.stop_reason = "手动停止"
+                return ("stopped", rechk)
+            if cleared:
+                patrol.restore_pitch_quick(runtime, adapter)
+                _reset_patrol_after_overlay(patrol, state)
+                return ("continue", rechk)
+            if popup_hint or rechk_popup:
+                state.next_social_popup_check_at = task_time.monotonic() + 5.0
+
+            if not hud_checkable or is_idle_hud(f_vision, rechk):
+                # Translucent/blurred modal (e.g. stacked Skip guide over monthly/season card)
+                # where Tab stays visible while the rod icon disappears: try bounded full-screen
+                # recovery without false-aborting if the player simply unequipped the rod.
+                if (
+                    hud_checkable
+                    and blurred_modal_hint
+                    and _is_blurred_rod_occluded(f_vision, rechk)
+                    and now >= state.next_blurred_recovery_at
+                ):
+                    recovered_blur = recover_unknown_fishing_overlay(
+                        runtime,
+                        rechk,
+                        is_blocked=lambda img: (
+                            not is_cast_line_active(f_vision, img)
+                            and (
+                                not is_idle_hud(f_vision, img)
+                                or _is_blurred_rod_occluded(f_vision, img)
+                            )
+                        ),
+                    )
+                    if runtime.stopped:
+                        counters.stop_reason = "手动停止"
+                        return ("stopped", rechk)
+                    if recovered_blur:
+                        patrol.restore_pitch_quick(runtime, adapter)
+                        _reset_patrol_after_overlay(patrol, state)
+                        runtime.log("界面已恢复，继续鱼塘巡逻。", detail=True)
+                        after_rec = runtime.capture()
+                        return ("continue", after_rec if after_rec is not None else rechk)
+                    state.next_blurred_recovery_at = task_time.monotonic() + 8.0
+                state.hidden_hud_miss_streak = 0
+                state.hidden_hud_diag_logged = False
+                state.blurred_rod_occluded_streak = 0
+                frame = rechk
+            elif not is_cast_line_active(f_vision, rechk):
+                state.hidden_hud_miss_streak += 1
+                if state.hidden_hud_miss_streak == 12 and not state.hidden_hud_diag_logged:
+                    return _recover_stuck_hidden_hud(
+                        runtime,
+                        adapter,
+                        patrol,
+                        rechk,
+                        f_vision=f_vision,
+                        net_guard=net_guard,
+                        counters=counters,
+                        skip_zones=skip_zones,
+                        state=state,
+                    )
+                runtime.sleep(0.25)
+                return ("continue", rechk)
+            else:
+                state.hidden_hud_miss_streak = 0
+                state.retract_attempts += 1
+                runtime.log("检测到鱼线仍处于抛出状态，先自动收竿再继续巡逻。", detail=True)
+                retracted = retract_cast_and_wait(
+                    runtime, adapter, f_vision, timeout_s=2.6, retries=1
+                )
+                if retracted:
+                    state.retract_attempts = 0
+                elif state.retract_attempts >= 2:
+                    runtime.sleep(1.2)
+                    state.retract_attempts = 0
+                return ("continue", rechk)
+        else:
+            state.retract_attempts = 0
+            state.hidden_hud_miss_streak = 0
+            state.hidden_hud_diag_logged = False
+            state.blurred_rod_occluded_streak = 0
+            frame = rechk
+    else:
+        state.retract_attempts = 0
+        state.hidden_hud_miss_streak = 0
+        state.hidden_hud_diag_logged = False
 
     if (
         runtime.find_text(
@@ -1317,6 +1731,9 @@ def _guard_patrol_frame(
         runtime.log("检测到「联机生机值已耗尽」提示，鱼塘自动钓鱼安全停止。")
         return ("stop", frame)
 
+    # 与海岸巡逻一致，忽略进食动画尾部短暂重现的 0；抛竿时的体力不足提示仍正常处理。
+    if task_time.monotonic() < counters.post_eat_grace_until:
+        return ("ok", frame)
     stam = ensure_stamina(
         runtime,
         adapter,
@@ -1329,10 +1746,15 @@ def _guard_patrol_frame(
     )
     if isinstance(stam, StaminaExhausted):
         patrol.stop_walk(adapter)
+        if runtime.stopped:
+            counters.stop_reason = "手动停止"
+            return ("stopped", stam.frame)
         counters.stop_reason = "体力耗尽"
         return ("stop", frame)
-    if stam.eats_added > 0:
-        patrol.stop_walk(adapter)
+    # 即使未消耗食物（例如取消过饱确认），ensure_stamina 也已释放前进键。
+    if stam.released:
+        patrol.walking = False
+        counters.post_eat_grace_until = task_time.monotonic() + 5.0
     counters.eats += stam.eats_added
     return ("ok", stam.frame)
 
@@ -1518,14 +1940,23 @@ def run_inland_lake_fishing(
     """Execute smooth 2D Pure Pursuit white-line inland-lake auto-fishing loop."""
     del observe_route  # retained in signature for backwards compatibility
     f_vision = (
-        FishingVision(fullscreen=runtime.display_profile == DisplayProfile.FULLSCREEN)
+        FishingVision(
+            fullscreen=runtime.display_profile == DisplayProfile.FULLSCREEN,
+            horizontal_scale_fn=lambda: runtime.capture_horizontal_scale,
+        )
         if fishing_vision is None
         else fishing_vision
     )
     c_vision = CoastalVision() if coastal_vision is None else coastal_vision
-    fd_vision = FoodVision() if food_vision is None else food_vision
+    fd_vision = (
+        FoodVision(horizontal_scale_fn=lambda: runtime.capture_horizontal_scale)
+        if food_vision is None else food_vision
+    )
     detector = (
-        DialogueDetector(vertical_scale_fn=lambda: runtime.capture_vertical_scale)
+        DialogueDetector(
+            vertical_scale_fn=lambda: runtime.capture_vertical_scale,
+            horizontal_scale_fn=lambda: runtime.capture_horizontal_scale,
+        )
         if dialogue_detector is None
         else dialogue_detector
     )
@@ -1614,7 +2045,9 @@ def run_inland_lake_fishing(
     route_end_mode = _normalize_route_end_mode(params.get("route_end_mode", "turnaround"))
     max_grid_steps = max(0, int(params.get("max_grid_steps", 0)))
     footprints_vision = CollectionAssistVision() if bool(params.get("auto_claim_footprints", False)) else None
-    footprints_state = HudFootprintsClaimState()
+    footprints_state = HudFootprintsClaimState.from_params(params)
+    if footprints_vision is not None:
+        warn_if_invalid_scheduled_footprints_time(runtime, footprints_state)
     sunrise_h, sunset_h, sun_ok = parse_sun_hours(params.get("sunrise"), params.get("sunset"))
     if not sun_ok:
         runtime.log(
@@ -1665,14 +2098,34 @@ def run_inland_lake_fishing(
             f"共抛竿 {counters.casts} 次，完成收竿 {counters.catches} 条{eat_note}{fp_note}{harvest_note}。"
         )
 
+    def _footprints_account_key() -> str | None:
+        acct: object = getattr(tracker, "account_key", None)
+        if isinstance(acct, str) and acct and acct != "default":
+            return acct
+        return None
+
+    popup_state = _PatrolPopupState()
+
     try:
         if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
-            counters.telemetry_stop_reason = "rod_equip_failed"
-            return InlandLakeFishingResult(False, 0, 0, 0, 0, "rod_equip_failed")
+            if not runtime.stopped and _clear_startup_blocking_popup(
+                runtime, f_vision, allow_blurred_rod_hint=False
+            ):
+                if runtime.stopped:
+                    counters.stop_reason = "手动停止"
+                    counters.telemetry_stop_reason = "stopped"
+                    return InlandLakeFishingResult(False, 0, 0, 0, 0, "stopped")
+                if not ensure_fishing_rod_equipped(runtime, adapter, f_vision):
+                    counters.telemetry_stop_reason = "rod_equip_failed"
+                    return InlandLakeFishingResult(False, 0, 0, 0, 0, "rod_equip_failed")
+            else:
+                counters.telemetry_stop_reason = "rod_equip_failed"
+                return InlandLakeFishingResult(False, 0, 0, 0, 0, "rod_equip_failed")
 
         if footprints_vision is not None and not runtime.stopped:
             init_cap = runtime.capture()
             if init_cap is not None:
+                tracker.try_detect_account(runtime, frame=init_cap)
                 maybe_claim_hud_footprints(
                     runtime,
                     init_cap,
@@ -1680,7 +2133,15 @@ def run_inland_lake_fishing(
                     footprints_state,
                     adapter=adapter,
                     now_fn=task_time.monotonic,
+                    account_key=_footprints_account_key(),
                 )
+
+        if not runtime.stopped:
+            _clear_startup_blocking_popup(runtime, f_vision, allow_blurred_rod_hint=True)
+        if runtime.stopped:
+            counters.stop_reason = "手动停止"
+            counters.telemetry_stop_reason = "stopped"
+            return InlandLakeFishingResult(False, 0, 0, 0, 0, "stopped")
 
         ok, start_reason, start_frame, light = patrol.startup(
             runtime, adapter, align_camera=align_camera
@@ -1707,9 +2168,17 @@ def run_inland_lake_fishing(
         }.get(target_quality, target_quality)
         sprint_zh = "直道自动奔跑" if enable_sprint else "全程步行"
         seg_zh = f"AI 语义分割({inland_seg.backend})" if inland_seg is not None else "纯白线视觉"
+        if footprints_vision is not None and footprints_vision.ready:
+            fp_zh = (
+                f"，每日 {footprints_state.normalized_scheduled_time} 定时领足迹"
+                if footprints_state.is_scheduled_mode
+                else "，自动领足迹"
+            )
+        else:
+            fp_zh = ""
         runtime.log(
             f"鱼塘自动钓鱼已启动（{stop_policy.startup_target_note()}，抛竿策略：{cast_strategy.label_zh}，"
-            f"{quality_zh}，{end_mode_zh}，{sprint_zh}；"
+            f"{quality_zh}，{end_mode_zh}，{sprint_zh}{fp_zh}；"
             f"2D 连续沿线追踪 + {seg_zh}，{light_zh(light, sunrise_h, sunset_h)}）。"
         )
 
@@ -1748,17 +2217,47 @@ def run_inland_lake_fishing(
                 counters=counters,
                 skip_zones=skip_zones,
                 auto_eat=auto_eat,
+                popup_state=popup_state,
             )
             if guard_status == "continue":
                 continue
             if guard_status == "stop":
                 break
-            if guard_status in ("stopped", "rod_equip_failed", "network_disconnected"):
+            if guard_status in ("stopped", "rod_equip_failed", "network_disconnected", "overlay_blocked"):
                 return InlandLakeFishingResult(
                     False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, guard_status
                 )
 
             now_t = task_time.monotonic()
+            if (
+                footprints_vision is not None
+                and footprints_vision.ready
+                and is_scheduled_footprints_claim_due(
+                    footprints_state,
+                    now_fn=lambda: now_t,
+                    account_key=_footprints_account_key(),
+                )
+            ):
+                patrol.stop_walk(adapter)
+                patrol.sync_sprint(runtime, adapter, frame, now_t, want=False)
+                fp_res = maybe_claim_hud_footprints(
+                    runtime,
+                    frame,
+                    footprints_vision,
+                    footprints_state,
+                    adapter=adapter,
+                    now_fn=task_time.monotonic,
+                    account_key=_footprints_account_key(),
+                )
+                if runtime.stopped:
+                    counters.stop_reason = "手动停止"
+                    return InlandLakeFishingResult(
+                        False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "stopped"
+                    )
+                if fp_res.triggered:
+                    patrol.restore_pitch_quick(runtime, adapter)
+                    continue
+
             seg_res = _segment_frame(frame)
             water_mask = seg_res.water_mask if (seg_res is not None and seg_res.water_px >= 2000) else None
             can_scan_fish = now_t >= skip_fish_until
@@ -1943,7 +2442,11 @@ def run_inland_lake_fishing(
         finish_status = (
             "stopped"
             if runtime.stopped or counters.stop_reason in ("手动停止", "丢失白线")
-            else "completed"
+            else (
+                "interrupted"
+                if counters.telemetry_stop_reason in ("overlay_blocked", "network_disconnected")
+                else "completed"
+            )
         )
         tracker.finish(
             status=finish_status,
