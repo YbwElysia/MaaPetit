@@ -21,15 +21,24 @@ LOBSTER_WARNINGS = frozenset((LANGOUSTINE_FRONT, CLAWED_RAISED))
 SMALL_SEAFOOD = frozenset((0, 1, 2, 3, 4))  # shrimp, crab, hermit crab, urchin, shell
 FLEEING_SMALL = frozenset((0, 1, 2))        # fast fleeing small seafood -> Lead Intercept
 
-# 0–4: small seafood, 5–6: langoustine, 7–9: clawed lobster.
-# 10–14 (spiny lobster, unknown, other, fish shadow, reef rock) are never chased in v1.
-_CATCHABLE = range(10)
+# Keep the model's pose IDs for tracking tests. Only these entries can start
+# or interrupt an automatic chase. A shell (4) is not a v1 target.
+PATROL_TARGETS = frozenset((
+    *FLEEING_SMALL, 3,  # Shrimp, crabs (including hermit crabs), sea urchins.
+    # *CLAWED_LOBSTER,  # Re-enable after validating the hold/release sequence.
+    # *LANGOUSTINE,
+))
+_CATCHABLE = SMALL_SEAFOOD | LANGOUSTINE | CLAWED_LOBSTER
 _MIN_IOU = 0.25
 _MAX_PROJECTION = REFERENCE_SIZE[0] / 3 + 30.0
 _MAX_RESIDUAL = 125.0
 _CATCH_RADIUS = 75.0
 _PITCH_START_DISTANCE = 340.0
 _OBLIQUE_FOCAL_X = 900.0  # ~70° horizontal FOV at 1280×720
+
+
+def is_patrol_target(class_id: int) -> bool:
+    return class_id in PATROL_TARGETS
 
 
 def target_priority(class_id: int) -> int:
@@ -46,7 +55,7 @@ def target_priority(class_id: int) -> int:
 def select_priority_target(detections: Iterable[BeachDetection]) -> BeachDetection | None:
     """Select the highest-priority catchable seafood, nearest within tier."""
     return min(
-        (d for d in detections if d.class_id in _CATCHABLE),
+        (d for d in detections if is_patrol_target(d.class_id)),
         key=lambda d: (target_priority(d.class_id), math.dist(d.center, PLAYER_SCREEN_CENTER), -d.confidence),
         default=None,
     )
@@ -73,7 +82,7 @@ def should_preempt_target(
     higher = [
         d
         for d in detections
-        if d.class_id in _CATCHABLE
+        if is_patrol_target(d.class_id)
         and target_priority(d.class_id) < cur_tier
         and d.confidence >= min_confidence
         and d.center[1] >= 80.0

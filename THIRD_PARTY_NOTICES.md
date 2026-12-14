@@ -1,5 +1,12 @@
 # 上游和第三方组件
 
+海岸巡逻自动赶海的两个 ONNX 模型由 [YbwElysia](https://github.com/YbwElysia) 训练，位于 `resource/model/beachcombing/`。赶海场景、标注类别与检测基准见 [Petit-Dataset 赶海子页面](https://github.com/YbwElysia/Petit-Dataset/blob/b3e24249113365f67865aaf22603b2b0b736afb9/docs/beachcombing.md)。
+
+- `beachcombing_det.onnx` 基于 [Ultralytics YOLOv8n](https://github.com/ultralytics/ultralytics) 的 15 类检测器，由 [full_yolov8n_960](https://github.com/YbwElysia/Petit-Dataset/tree/b3e24249113365f67865aaf22603b2b0b736afb9/models/full_yolov8n_960) 导出，使用 960 × 544 输入、FP16 卷积参数和 FP32 输入输出。模型元数据标注 [AGPL-3.0](https://www.ultralytics.com/license)。全图检测和局部复核共用这一份权重。
+- `beach_seg.onnx` 为独立训练的地形分割模型，采用 MobileNetV2 风格的编码器与多尺度特征金字塔融合，输入为 320 × 192，输出其他、深海、浅滩和沙滩四类像素。模型使用 FP32。
+
+作者 YbwElysia 已授权这两个导出的 ONNX 权重随 MaaPetit 按 [AGPL-3.0](LICENSE) 分发。该授权仅适用于上述两个模型权重。数据集的使用范围见 [Petit-Dataset 的版权声明](https://github.com/YbwElysia/Petit-Dataset/blob/b3e24249113365f67865aaf22603b2b0b736afb9/README.md#copyright--compliance)。发行包不含训练视频和标注数据，游戏素材的权利归相应权利人。
+
 自动钓鱼的咬钩图标模板（`resource/image/fishing/bite_icon.png`，按 `1280×720` 等比缩放）及鱼线变红防断线与状态切换思路参考 [mywen35-beep/XXB](https://github.com/mywen35-beep/XXB)（GPL-3.0，许可证见 `licenses/Routes-GPL-3.0.txt`）。具体 Python/OpenCV 识别实现与 MaaFramework 动作流程在本项目中独立编写。
 
 地图标记参考 [Whimbox](https://github.com/nikkigallery/Whimbox/tree/2a75df818c28e9f4af2b3e81c0db12d7694a20d1) 的美鸭梨接口、坐标转换和 Snappy 解码实现（GPL-3.0，许可证见 licenses/Routes-GPL-3.0.txt）。透明遮罩和 Tauri 登录界面在本项目中实现。

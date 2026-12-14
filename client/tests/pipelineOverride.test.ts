@@ -212,8 +212,11 @@ describe('beachcombing task options & preset integration', () => {
   const presets = JSON.parse(readFileSync(new URL('../../tasks/Presets.json', import.meta.url), 'utf8'));
   const project: ProjectInterface = { ...testInterface, task: beach.task, option: beach.option };
 
-  it('generates default MaaPetit_Beachcombing pipeline overrides including record_harvest and use_dml', () => {
-    const optionValues = initializeAllOptionValues(beach.task[0].option, beach.option);
+  it('uses the v1 catch scope and global acceleration even with old draft settings', () => {
+    const optionValues = initializeAllOptionValues(beach.task[0].option, beach.option, {
+      Beachcombing_UseDML: { type: 'switch', value: true },
+      Beachcombing_TargetMode: { type: 'select', caseName: 'lobster' },
+    });
     const task: SelectedTask = {
       id: 'beach-1',
       taskName: 'beachcombing',
@@ -225,12 +228,10 @@ describe('beachcombing task options & preset integration', () => {
     const params = overrides.at(-1).MaaPetit_Beachcombing.custom_action_param;
     expect(params).toEqual({
       max_catches: 20,
-      target_mode: 'all',
       patrol_direction: 'auto',
       auto_eat: true,
       record_harvest: true,
       confidence_percent: 25,
-      use_dml: true,
       debug: false,
     });
     expect(validateInstanceInputOptions([task], project, 'petit_windows', 'default')).toEqual([]);

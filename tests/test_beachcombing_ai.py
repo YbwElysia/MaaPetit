@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -61,10 +61,10 @@ class TestBeachDetector(unittest.TestCase):
     def test_detect_crop_maps_roi_coordinates_back_to_full_frame(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         net = Mock()
-        # 384x384 crop over 512x512 ROI (scale=0.75, pad=0) centered at (700, 360) -> cx0=444, cy0=104.
-        net.forward.return_value = _predictions((192.0, 192.0, 30.0, 30.0, 1, 0.88))
+        # The same 960x544 network letterboxes a 512x512 crop with 208 px of padding on each side.
+        net.forward.return_value = _predictions((480.0, 272.0, 34.0, 34.0, 1, 0.88))
         with patch.object(ai, "create_ort_session", return_value=net):
-            crop_det = ai.BeachDetectorAI(ai.BEACH_CROP_MODEL_PATH)
+            crop_det = ai.BeachDetectorAI()
         hits = crop_det.detect_crop(frame, (700.0, 360.0), crop_size=512)
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0].class_id, 1)
@@ -103,10 +103,9 @@ class TestBeachDetector(unittest.TestCase):
         self.assertTrue(ai.BEACH_MODEL_PATH.is_file())
         self.assertTrue(ai.BEACH_SEG_MODEL_PATH.is_file())
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-        with patch.object(ort_ctypes, "_dml_enabled", return_value=True) as global_option:
+        with patch.dict(os.environ, {"MAAPETIT_ORT_DML": "0"}):
             detector = ai.BeachDetectorAI()
             segmenter = ai.BeachSegmenterAI()
-            global_option.assert_not_called()
         with patch.object(ai, "create_ort_session", return_value=None):
             det_fb = ai.BeachDetectorAI()
             seg_fb = ai.BeachSegmenterAI()
@@ -135,43 +134,42 @@ class TestBeachDetector(unittest.TestCase):
             self.assertFalse(seg.ready)
             self.assertIsNone(seg.segment(frame))
 
-    def test_custom_weights_size_and_cache_isolation(self) -> None:
-        custom = Path("custom.onnx")
+    def test_beach_models_follow_global_backend_and_reuse_its_session_cache(self) -> None:
+        from maapetit.agent import task_control
+
+        session = Mock(directml_enabled=False)
         with (
             patch.object(ai, "_DETECTORS", {}),
-            patch.object(Path, "is_file", return_value=True),
-            patch.object(Path, "read_bytes", return_value=b"imgsz\x12\x0a[640, 640]"),
+            patch.object(ai, "_SEGMENTERS", {}),
+            patch.object(task_control, "active_session", return_value=session),
+            patch.dict(os.environ, {"MAAPETIT_ORT_DML": ""}),
             patch.object(ai, "create_ort_session", return_value=Mock()) as load,
         ):
-            default = ai.get_beach_detector()
-            self.assertIsNotNone(default)
-            self.assertIs(default, ai.get_beach_detector(ai.BEACH_MODEL_PATH))
-            custom_cpu = ai.get_beach_detector(custom)
-            self.assertIsNot(custom_cpu, default)
-            custom_dml = ai.get_beach_detector(custom, use_dml=True)
-            self.assertIsNot(custom_cpu, custom_dml)
-            self.assertIs(custom_cpu, ai.get_beach_detector(custom))
-            self.assertEqual([call.kwargs["use_dml"] for call in load.call_args_list], [False, False, True])
-            self.assertEqual(load.call_args.kwargs["warmup_shape"], (1, 3, 640, 640))
-        self.assertIsNone(ai.get_beach_detector(ai.BEACH_MODEL_PATH.with_name("__missing__.onnx")))
-        self.assertIsNone(ai.get_beach_segmenter(ai.BEACH_SEG_MODEL_PATH.with_name("__missing__.onnx")))
+            for getter in (ai.get_beach_detector, ai.get_beach_segmenter):
+                session.directml_enabled = False
+                cpu = getter()
+                self.assertIsNotNone(cpu)
+                self.assertIs(getter(), cpu)
+                session.directml_enabled = True
+                gpu = getter()
+                self.assertIsNotNone(gpu)
+                self.assertIsNot(cpu, gpu)
+                with patch.dict(os.environ, {"MAAPETIT_ORT_DML": "0"}):
+                    self.assertIs(getter(), cpu)
+                self.assertIs(getter(), gpu)
+            self.assertEqual(load.call_count, 4)
+            for call in load.call_args_list:
+                self.assertNotIn("use_dml", call.kwargs)
 
-    def test_session_dml_override_and_legacy_default(self) -> None:
-        class ProbeComplete(Exception):
-            pass
-
-        for requested, inherited in ((True, False), (False, True), (None, True), (None, False)):
-            with (
-                self.subTest(requested=requested, inherited=inherited),
-                patch.object(ort_ctypes, "_dml_enabled", return_value=inherited) as option,
-                patch.object(ort_ctypes, "_dml_device_candidates", side_effect=ProbeComplete) as probe,
-                patch.object(ort_ctypes, "get_ort_runtime") as runtime,
-            ):
-                runtime.return_value.CreateSessionOptions.side_effect = ProbeComplete
-                kwargs = {} if requested is None else {"use_dml": requested}
-                self.assertIsNone(ort_ctypes.create_ort_session(b"test", **kwargs))
-                self.assertEqual(option.called, requested is None)
-                self.assertEqual(probe.called, inherited if requested is None else requested)
+    def test_missing_bundled_models_are_unavailable(self) -> None:
+        with (
+            patch.object(ai, "_DETECTORS", {}),
+            patch.object(ai, "_SEGMENTERS", {}),
+            patch.object(ai, "BEACH_MODEL_PATH", ai.BEACH_MODEL_PATH.with_name("__missing__.onnx")),
+            patch.object(ai, "BEACH_SEG_MODEL_PATH", ai.BEACH_SEG_MODEL_PATH.with_name("__missing__.onnx")),
+        ):
+            self.assertIsNone(ai.get_beach_detector())
+            self.assertIsNone(ai.get_beach_segmenter())
 
 
 def _target(class_id: int, x: float = 640, y: float = 420, size: float = 40, score: float = 0.8) -> BeachDetection:
@@ -330,7 +328,7 @@ class TestBeachTracking(unittest.TestCase):
         for hit in ignored:
             self.assertIsNone(vision.match_target(hit, [hit]))
             self.assertFalse(vision.in_catch_zone(hit))
-        for c in range(10):
+        for c in range(4):
             near = _target(c, 660, 415, score=0.3)
             far = _target(1, 640, 360, score=0.99)
             self.assertIs(vision.select_target([*ignored, far, near]), near)
@@ -459,19 +457,17 @@ class TestBeachTracking(unittest.TestCase):
         orb.reset(10.8, apply_cooldown=False)
         self.assertFalse(orb.maybe_start([reef_det], m_sea_right, "ccw", now=12.0))
 
-    def test_strict_target_priority_clawed_over_langoustine_over_small_and_preemption(self) -> None:
+    def test_v1_excluded_classes_cannot_be_selected_or_interrupt_a_chase(self) -> None:
         crab_near = _target(1, x=640, y=460, score=0.95)
-        urchin_near = _target(3, x=650, y=455, score=0.95)
+        for kind in range(4, 15):
+            other = _target(kind, x=640, y=415, score=0.99)
+            self.assertIsNone(vision.select_target([other]))
+            self.assertIs(vision.select_target([other, crab_near]), crab_near)
+            self.assertIsNone(vision.should_preempt_target(crab_near, [other]))
+
+    def test_preemption_debouncer_keeps_species_separate(self) -> None:
         lang = _target(5, x=520, y=300, score=0.80)
         clawed = _target(7, x=900, y=220, score=0.75)
-        self.assertIs(vision.select_target([crab_near, lang, clawed]), clawed)
-        self.assertIs(vision.select_target([crab_near, urchin_near, lang]), lang)
-        self.assertIs(vision.should_preempt_target(crab_near, [crab_near, lang]), lang)
-        self.assertIs(vision.should_preempt_target(lang, [lang, clawed]), clawed)
-        self.assertIsNone(vision.should_preempt_target(clawed, [lang, clawed]))
-        # Never preempt while already sneaking or inside Arrival catch ring.
-        self.assertIsNone(vision.should_preempt_target(crab_near, [crab_near, lang], in_arrival=True))
-        self.assertIsNone(vision.should_preempt_target(lang, [lang, clawed], holding_sneak=True))
         # Temporal debouncer rejects single-frame class flickers and confirms 2 consecutive hits.
         db = vision.PreemptDebouncer(min_hits=2)
         self.assertIsNone(db.confirm(lang))

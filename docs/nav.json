@@ -77,6 +77,15 @@
               }
             },
             {
+              "slug": "manual/features/beachcombing",
+              "file": "manual/features/beachcombing.md",
+              "title": { "zh-cn": "海岸巡逻自动赶海", "en-us": "Coastal Patrol Auto-Beachcombing" },
+              "description": {
+                "zh-cn": "在沙滩开始巡逻，捕捉普通虾、蟹和海胆，查看赶海轨迹与收获。",
+                "en-us": "Start a beach patrol for shrimp, crabs and sea urchins, follow its route and review catches."
+              }
+            },
+            {
               "slug": "manual/features/pond-fishing",
               "file": "manual/features/pond-fishing.md",
               "title": { "zh-cn": "鱼塘自动钓鱼", "en-us": "Pond Auto-Fishing" },
@@ -285,6 +294,7 @@
       "日常领奖与福利": "manual/features/daily",
       "3d-自动寻路": "manual/features/daily",
       "自动钓鱼": "manual/features/fishing",
+      "自动赶海": "manual/features/beachcombing",
       "三种模式如何选择": "manual/features/fishing",
       "通用钓鱼保护与选项": "manual/features/fishing",
       "自动做菜": "manual/features/cooking",
@@ -307,6 +317,7 @@
       "daily-claims--rewards": "manual/features/daily",
       "3d-auto-navigation": "manual/features/daily",
       "auto-fishing": "manual/features/fishing",
+      "auto-beachcombing": "manual/features/beachcombing",
       "auto-cooking": "manual/features/cooking",
       "safe-auto-cooking": "manual/features/cooking",
       "resident-assist": "manual/features/resident-assist",

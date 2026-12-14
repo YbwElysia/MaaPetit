@@ -1,7 +1,6 @@
 """Modular coastal beachcombing package: capture, tracking, reef inspection, shoreline navigation & per-species strategies."""
 from __future__ import annotations
 
-from maapetit.agent.beachcombing.capture import FastWin32Grabber
 from maapetit.agent.beachcombing.navigation import (
     BeachRoute,
     PatrolHeadingTracker,
@@ -70,7 +69,6 @@ __all__ = [
     "ChaseSteering",
     "CoastalPathMemory",
     "FLEEING_SMALL",
-    "FastWin32Grabber",
     "LANGOUSTINE",
     "LANGOUSTINE_FRONT",
     "ObstacleMemory",

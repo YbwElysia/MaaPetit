@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
-from pathlib import Path
 import re
 import threading
 
@@ -13,11 +12,10 @@ import numpy as np
 from maapetit.agent.coastal_ai import _infer_net, _net_backend_name
 from maapetit.agent.daily.runtime import RESOURCE
 from maapetit.agent.img_types import Frame
-from maapetit.agent.ort_ctypes import OrtCtypesSession, create_ort_session
+from maapetit.agent.ort_ctypes import OrtCtypesSession, _dml_enabled, create_ort_session
 
 
 BEACH_MODEL_PATH = RESOURCE / "model" / "beachcombing" / "beachcombing_det.onnx"
-BEACH_CROP_MODEL_PATH = RESOURCE / "model" / "beachcombing" / "beachcombing_det_crop.onnx"
 BEACH_SEG_MODEL_PATH = RESOURCE / "model" / "beachcombing" / "beach_seg.onnx"
 
 _FEATURES = 4 + 15  # cx, cy, width, height, then per-class probabilities
@@ -67,11 +65,6 @@ def _input_shape(model: bytes) -> tuple[int, int]:
     return (960, 960)
 
 
-def _input_size(model: bytes) -> int:
-    h, w = _input_shape(model)
-    return max(h, w)
-
-
 def _decode(
     output: Frame, *, width: int, height: int, scale: float, pad_x: int, pad_y: int, confidence: float,
 ) -> list[BeachDetection]:
@@ -116,20 +109,18 @@ def _decode(
 class BeachDetectorAI:
     """Thread-safe YOLO detector using ORT (optional DirectML) or OpenCV DNN."""
 
-    def __init__(self, model_path: Path = BEACH_MODEL_PATH, *, use_dml: bool = False) -> None:
-        self.model_path = Path(model_path)
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._net: OrtCtypesSession | cv2.dnn.Net | None = None
-        if not self.model_path.is_file():
+        if not BEACH_MODEL_PATH.is_file():
             return
-        data = self.model_path.read_bytes()
+        data = BEACH_MODEL_PATH.read_bytes()
         if not data:
             return
         self._in_h, self._in_w = _input_shape(data)
-        self._size = max(self._in_h, self._in_w)
         self._canvas = np.full((self._in_h, self._in_w, 3), 114, dtype=np.uint8)
         self._net = create_ort_session(
-            data, warmup_shape=(1, 3, self._in_h, self._in_w), use_dml=use_dml,
+            data, warmup_shape=(1, 3, self._in_h, self._in_w),
         )
         if self._net is None:
             # Loading from bytes also supports non-ASCII installation paths on Windows.
@@ -180,7 +171,7 @@ class BeachDetectorAI:
         crop_size: int = 512,
         confidence: float = 0.25,
     ) -> list[BeachDetection]:
-        """Run fast Tracking-by-Crop detection on a square ROI around `center` and map back to full-frame coords."""
+        """Reuse this detector on a square ROI around `center` and map back to full-frame coords."""
         if not self.ready or frame.size == 0 or frame.ndim != 3 or frame.shape[2] != 3:
             return []
         height, width = frame.shape[:2]
@@ -204,26 +195,18 @@ class BeachDetectorAI:
 class BeachSegmenterAI:
     """Thread-safe oblique 4-class beach terrain segmenter (`other / deep_ocean / shallow_shoal / beach_sand`)."""
 
-    def __init__(
-        self,
-        model_path: Path = BEACH_SEG_MODEL_PATH,
-        *,
-        use_dml: bool = False,
-        input_w: int = _SEG_INPUT_W,
-        input_h: int = _SEG_INPUT_H,
-    ) -> None:
-        self.model_path = Path(model_path)
-        self.input_w = int(input_w)
-        self.input_h = int(input_h)
+    def __init__(self) -> None:
+        self.input_w = _SEG_INPUT_W
+        self.input_h = _SEG_INPUT_H
         self._lock = threading.Lock()
         self._net: OrtCtypesSession | cv2.dnn.Net | None = None
-        if not self.model_path.is_file():
+        if not BEACH_SEG_MODEL_PATH.is_file():
             return
-        data = self.model_path.read_bytes()
+        data = BEACH_SEG_MODEL_PATH.read_bytes()
         if not data:
             return
         self._net = create_ort_session(
-            data, warmup_shape=(1, 3, self.input_h, self.input_w), use_dml=use_dml,
+            data, warmup_shape=(1, 3, self.input_h, self.input_w),
         )
         if self._net is None:
             self._net = cv2.dnn.readNetFromONNX(np.frombuffer(data, dtype=np.uint8))
@@ -266,49 +249,33 @@ class BeachSegmenterAI:
         )
 
 
-_DETECTORS: dict[tuple[Path, bool], BeachDetectorAI] = {}
-_SEGMENTERS: dict[tuple[Path, bool], BeachSegmenterAI] = {}
-_DETECTOR_LOCK = threading.Lock()
+_DETECTORS: dict[bool, BeachDetectorAI] = {}
+_SEGMENTERS: dict[bool, BeachSegmenterAI] = {}
+_MODEL_LOCK = threading.Lock()
 
 
-def get_beach_detector(model_path: Path | None = None, *, use_dml: bool = False) -> BeachDetectorAI | None:
-    path = (model_path or BEACH_MODEL_PATH).resolve()
-    key = path, use_dml
-    with _DETECTOR_LOCK:
-        detector = _DETECTORS.get(key)
-        if detector is not None and detector.ready:
-            return detector
+def _get_model[T: (BeachDetectorAI, BeachSegmenterAI)](cache: dict[bool, T], factory: type[T]) -> T | None:
+    # Match the global ORT policy, including MAAPETIT_ORT_DML. Never reuse
+    # a DirectML session when the current task requests CPU inference.
+    use_dml = _dml_enabled()
+    with _MODEL_LOCK:
+        model = cache.get(use_dml)
+        if model is not None and model.ready:
+            return model
         try:
-            detector = BeachDetectorAI(path, use_dml=use_dml)
+            model = factory()
         except (OSError, cv2.error) as exc:
-            _LOG.warning("赶海模型加载失败: %s", exc)
+            _LOG.warning("赶海模型 %s 加载失败: %s", factory.__name__, exc)
             return None
-        if not detector.ready:
+        if not model.ready:
             return None
-        _DETECTORS[key] = detector
-        return detector
+        cache[use_dml] = model
+        return model
 
 
-def get_beach_crop_detector(*, use_dml: bool = False) -> BeachDetectorAI | None:
-    """Return optional fast 384×384 FP16 Tracking-by-Crop detector when bundled."""
-    if not BEACH_CROP_MODEL_PATH.is_file():
-        return None
-    return get_beach_detector(BEACH_CROP_MODEL_PATH, use_dml=use_dml)
+def get_beach_detector() -> BeachDetectorAI | None:
+    return _get_model(_DETECTORS, BeachDetectorAI)
 
 
-def get_beach_segmenter(model_path: Path | None = None, *, use_dml: bool = False) -> BeachSegmenterAI | None:
-    path = (model_path or BEACH_SEG_MODEL_PATH).resolve()
-    key = path, use_dml
-    with _DETECTOR_LOCK:
-        segmenter = _SEGMENTERS.get(key)
-        if segmenter is not None and segmenter.ready:
-            return segmenter
-        try:
-            segmenter = BeachSegmenterAI(path, use_dml=use_dml)
-        except (OSError, cv2.error) as exc:
-            _LOG.warning("赶海地形分割模型加载失败: %s", exc)
-            return None
-        if not segmenter.ready:
-            return None
-        _SEGMENTERS[key] = segmenter
-        return segmenter
+def get_beach_segmenter() -> BeachSegmenterAI | None:
+    return _get_model(_SEGMENTERS, BeachSegmenterAI)

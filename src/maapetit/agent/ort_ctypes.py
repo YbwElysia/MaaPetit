@@ -374,7 +374,6 @@ class OrtCtypesSession:
         inter_op_threads: int = 1,
         allow_spinning: bool = False,
         warmup_shape: tuple[int, ...] | None = None,
-        use_dml: bool | None = None,
     ) -> None:
         if not model_bytes:
             raise ValueError("model_bytes must be non-empty")
@@ -385,7 +384,7 @@ class OrtCtypesSession:
 
         self.backend_device: str = "cpu"  # [gpu patch] "cpu" 或 "dml:<设备号>"
         # [gpu patch] 候选顺序：DirectML（按设备号逐个探测）→ CPU（最后兜底）
-        dml_requested = _dml_enabled() if use_dml is None else use_dml
+        dml_requested = _dml_enabled()
         dml_devices = _dml_device_candidates() if dml_requested else []
         attempts: list[int | None] = [*dml_devices, None]
         buf = (ctypes.c_ubyte * len(model_bytes)).from_buffer_copy(model_bytes)
@@ -694,9 +693,8 @@ def create_ort_session(
     inter_op_threads: int = 1,
     allow_spinning: bool = False,
     warmup_shape: tuple[int, ...] | None = None,
-    use_dml: bool | None = None,
 ) -> OrtCtypesSession | None:
-    """Return a session or None. Omit use_dml to inherit the task/environment setting."""
+    """Create an `OrtCtypesSession` from in-memory ONNX bytes, returning `None` on any failure."""
     rt = get_ort_runtime(dll_path=dll_path)
     if rt is None:
         return None
@@ -708,7 +706,6 @@ def create_ort_session(
             inter_op_threads=inter_op_threads,
             allow_spinning=allow_spinning,
             warmup_shape=warmup_shape,
-            use_dml=use_dml,
         )
     except Exception as exc:
         _LOG.debug("Failed to create ONNX Runtime session (falling back to cv2.dnn): %s", exc)

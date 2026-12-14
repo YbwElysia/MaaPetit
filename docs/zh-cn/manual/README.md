@@ -28,6 +28,7 @@ MaaPetit 是《星布谷地》（Petit Planet）PC 端的桌面辅助工具，�
 | [功能与任务队列](features/README.md) | 内置预设、单条或队列运行、特殊动作、游戏自动启停、定时执行与 Webhook 推送 |
 | [日常领奖与自动寻路](features/daily.md) | 飞件箱、活动中心、足迹手册、万象收藏、星空街市每日交游、兑换码与 3D 自动寻路 |
 | [自动钓鱼](features/fishing.md) | 海岸巡逻、鱼塘沿线与星空街市绕桥，含金边筛选、焕彩鱼获统计与自动进食保护 |
+| [海岸巡逻自动赶海](features/beachcombing.md) | 选择巡逻方向，捕捉普通虾、蟹和海胆，查看轨迹与收获 |
 | [自动做菜](features/cooking.md) | 灶台连续烹饪、剩余零头制作与自选食材品质范围控制 |
 | [自动砍树](features/tree-chopping.md) | 沿白线路线自动砍树，路线铺法与参数选项 |
 | [常驻辅助（11 项）](features/resident-assist.md) | 手动跑图时的自动对话、自动拾取三开关与黑白名单、自动提竿、节奏挑战等 11 项辅助 |

@@ -117,6 +117,7 @@ def run(monkeypatch, blank, camera):
     network.check_and_recover.return_value = NetworkOk(blank)
     detector = Mock()
     detector.detect.return_value = []
+    detector.detect_crop.return_value = []
     segmenter = Mock()
     segmenter.segment.return_value = _sand_left_seg()
     food, dialogue = Mock(), Mock()
@@ -132,6 +133,14 @@ def run(monkeypatch, blank, camera):
     return session
 
 
+@pytest.fixture
+def enable_lobster_strategies(monkeypatch):
+    """Exercise the parked strategies without exposing a runtime switch in v1."""
+    from maapetit.agent.beachcombing import tracking
+
+    monkeypatch.setattr(tracking, "PATROL_TARGETS", tracking.PATROL_TARGETS | tracking.CLAWED_LOBSTER | tracking.LANGOUSTINE)
+
+
 def assert_single_release(run):
     assert [event for event in run.adapter.events if event[1] == 0] == [("down", 0), ("up", 0)]
     assert run.releases == 1 and run.taps == 0
@@ -141,9 +150,11 @@ def assert_single_release(run):
 
 
 @pytest.mark.parametrize("kind", [5, 6, 7, 8, 9])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_first_lobster_sighting_brakes_and_holds_before_status_or_prompt(run, blank, kind):
     run._walk("forward", "left")
     run.detector.detect.return_value = [target(kind, x=631, y=205)]
+    run.detector.detect_crop.return_value = run.detector.detect.return_value
     run._prompt = Mock(side_effect=AssertionError("prompt scan preceded brake"))
 
     def check_brake(frame):
@@ -160,11 +171,11 @@ def test_first_lobster_sighting_brakes_and_holds_before_status_or_prompt(run, bl
     run.rt.press_key.assert_not_called()
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_first_clawed_sighting_interrupts_crab_crop_and_holds_before_prompt(run, blank, yellow):
     crab = target(1, y=180)
     clawed = target(7, x=633, y=210)
-    run.crop_detector = Mock(ready=True)
-    run.crop_detector.detect_crop.return_value = [clawed]
+    run.detector.detect_crop.return_value = [clawed]
     run.detector.detect.return_value = [crab, clawed]
 
     def check_hold(frame, *, fast):
@@ -176,17 +187,17 @@ def test_first_clawed_sighting_interrupts_crab_crop_and_holds_before_prompt(run,
     assert run._approach(crab, blank, prompt=False) is yellow
     assert run.detector.detect.call_count == 1
     # Same-frame validation before preemption, then the normal tracking crop.
-    assert run.crop_detector.detect_crop.call_count == 2
+    assert run.detector.detect_crop.call_count == 2
     assert run._last_approach_target.class_id == 7
     assert_single_release(run)
 
 
 @pytest.mark.parametrize("local", [[], [target(1, 505, 176)], [target(7, 595, 176)]])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_unverified_distant_side_lobster_cannot_hijack_a_crab(run, blank, local):
     crab = target(1, 789, 176)
     candidate = target(7, 505, 176)
-    run.crop_detector = Mock(ready=True)
-    run.crop_detector.detect_crop.return_value = local
+    run.detector.detect_crop.return_value = local
     run.detector.detect.return_value = [crab, candidate]
     assert run._detect(blank) == [crab]
     run.rt.capture.side_effect = [blank, blank, TaskStopped("end")]
@@ -196,6 +207,7 @@ def test_unverified_distant_side_lobster_cannot_hijack_a_crab(run, blank, local)
     assert ("down", 0) not in run.adapter.events
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_scattered_side_hits_across_a_sweep_do_not_establish_a_permanent_lock(run, blank):
     candidate = target(7, 505, 176)
     run.detector.detect.side_effect = [[]] * 9 + [[candidate]] * 2 + [[]] * 28 + [TaskStopped("stuck")]
@@ -204,6 +216,7 @@ def test_scattered_side_hits_across_a_sweep_do_not_establish_a_permanent_lock(ru
     assert not any("已多帧确认" in args.args[0] for args in run.rt.log.call_args_list)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_distant_side_lobster_requires_sustained_evidence_then_can_search(run, blank, yellow):
     candidate = target(7, 546, 176)
     run.detector.detect.side_effect = [[candidate]] * 10 + [[]] * 33 + [[target(8, 546, 216)]] * 2
@@ -223,9 +236,9 @@ def test_distant_side_lobster_requires_sustained_evidence_then_can_search(run, b
     assert_single_release(run)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_crop_loss_brakes_before_full_detector_and_keeps_tongs_down(run, blank, yellow):
-    run.crop_detector = Mock(ready=True)
-    run.crop_detector.detect_crop.side_effect = [[target(7)], []] + [[target(8)]] * 3
+    run.detector.detect_crop.side_effect = [[target(7)], []] + [[target(8)]] * 3
 
     def check_brake(frame, **kwargs):
         assert not run.adapter.held and run._held("primary_action")
@@ -238,6 +251,7 @@ def test_crop_loss_brakes_before_full_detector_and_keeps_tongs_down(run, blank, 
     assert_single_release(run)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_clawed_lobster_waits_for_lowered_claws_then_walks_and_releases_on_prompt(run, blank, yellow, camera):
     run.rt.capture.side_effect = [blank] * 5 + [yellow]
     run.detector.detect.side_effect = [
@@ -254,6 +268,7 @@ def test_clawed_lobster_waits_for_lowered_claws_then_walks_and_releases_on_promp
     assert any(c.args[2] > 0 for c in camera.call_args_list)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_lost_clawed_lobster_cleans_up_hold_without_counting_a_clamp(run, blank):
     run.rt.capture.return_value = blank
     run.detector.detect.return_value = []
@@ -266,6 +281,7 @@ def test_lost_clawed_lobster_cleans_up_hold_without_counting_a_clamp(run, blank)
 
 
 @pytest.mark.parametrize("kind,x,y,sign", [(1, 600, 170, -1), (2, 960, 400, 1), (9, 800, 360, 1)])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_every_capture_5_to_12_gets_a_new_angle_and_no_blind_tap(run, blank, yellow, camera, kind, x, y, sign):
     views = []
 
@@ -333,6 +349,7 @@ def test_view_search_stops_on_relock(run, blank, yellow, camera, found_on):
 
 
 @pytest.mark.parametrize("safe,warning", [(5, 6), (7, 9), (8, 9)])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_lobsters_hold_tongs_and_stop_even_for_a_distant_warning(run, blank, yellow, monkeypatch, safe, warning):
     run._walk("forward", "right")
     monkeypatch.setattr(beach, "_safe_is_sprinting", lambda frame, **kw: frame is blank)
@@ -362,6 +379,7 @@ def test_lobsters_hold_tongs_and_stop_even_for_a_distant_warning(run, blank, yel
 
 
 @pytest.mark.parametrize("warning,safe", [(6, 5), (9, 8)])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_lobster_warning_stops_until_safe_pose_even_with_yellow_button(run, yellow, warning, safe):
     run._walk("forward", "right")
     run.rt.capture.return_value = yellow
@@ -373,7 +391,7 @@ def test_lobster_warning_stops_until_safe_pose_even_with_yellow_button(run, yell
     assert_single_release(run)
 
 
-@pytest.mark.parametrize("kind", range(5))
+@pytest.mark.parametrize("kind", range(4))
 def test_direct_prompt_uses_one_click_and_unconfirmed_reward_does_not_count(run, yellow, kind):
     run._pursue(target(kind), yellow)
     run.rt.press_key.assert_called_once_with("primary_action", post_delay=0)
@@ -382,6 +400,7 @@ def test_direct_prompt_uses_one_click_and_unconfirmed_reward_does_not_count(run,
 
 
 @pytest.mark.parametrize("kind", [0, 5, 7])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_close_box_without_button_cannot_trigger_a_click(run, blank, kind):
     run._confirm = Mock()
     run._pursue(target(kind, y=460), blank)
@@ -392,6 +411,7 @@ def test_close_box_without_button_cannot_trigger_a_click(run, blank, kind):
 
 
 @pytest.mark.parametrize("warning", [6, 9])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_lobster_warning_never_releases_until_user_stops(run, yellow, warning):
     run.rt.capture.side_effect = [yellow, yellow, TaskStopped("stop")]
     run.detector.detect.return_value = [target(warning)]
@@ -405,6 +425,7 @@ def test_lobster_warning_never_releases_until_user_stops(run, yellow, warning):
 
 
 @pytest.mark.parametrize("warning,safe", [(6, 5), (9, 7)])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_patrol_holds_through_long_warning_before_moving(run, yellow, warning, safe):
     run._walk("forward")
     def status(frame):
@@ -512,6 +533,31 @@ def test_only_confirmed_new_catch_dialogue_advances(run, blank):
     run.rt.press_key.assert_called_once_with("skip", post_delay=0.45)
 
 
+@pytest.mark.parametrize("mode", ["all", "small", "lobster", "langoustine"])
+def test_v1_target_scope_applies_to_saved_options_full_frame_and_crop(run, blank, mode):
+    run.options = beach._Options.parse({"target_mode": mode})
+    boxes = [target(i, x=100 + 65 * i) for i in range(15)]
+    run.detector.detect.return_value = boxes
+    run.detector.detect_crop.return_value = boxes
+    assert run._detect(blank) == boxes[:4]
+    assert run.reefs == [boxes[14]]
+    assert run._detect_crop(blank, (640, 360), confidence=0.15, locked=boxes[1]) == boxes[:4]
+
+
+@pytest.mark.parametrize("kind", [None, 4, 5, 6, 7, 8, 9])
+def test_v1_yellow_prompt_alone_or_with_excluded_class_never_fires(run, yellow, kind):
+    hit = target(kind) if kind is not None else None
+    run.detector.detect.return_value = [hit] if hit else []
+    run.rt.capture.side_effect = [yellow, TaskStopped("done")]
+    run._begin_sneak = Mock(side_effect=AssertionError("v1 must never sneak"))
+    with pytest.raises(TaskStopped, match="done"):
+        run._patrol()
+    assert run._approach(hit, yellow, prompt=True) is None
+    run.rt.press_key.assert_not_called()
+    assert run.acquired == run.taps == run.releases == 0
+    assert not any(code == 0 for _, code in run.adapter.events)
+
+
 def test_options_parse_patrol_direction_and_ignore_fish_and_spiny_lobster(run, blank):
     assert beach._Options.parse({}).patrol_direction == "auto"
     opts = beach._Options.parse({"patrol_direction": "cw", "max_catches": "50", "confidence": 0.3})
@@ -519,8 +565,7 @@ def test_options_parse_patrol_direction_and_ignore_fish_and_spiny_lobster(run, b
     with pytest.raises(ValueError):
         beach._Options.parse({"patrol_direction": "invalid"})
     run.detector.detect.return_value = [target(i, x=100 + 65 * i) for i in range(15)]
-    # All mode catches 0..9 only (strictly ignores 10 spiny lobster, 13 fish shadow, 14 reef rock).
-    assert [d.class_id for d in run._detect(blank)] == list(range(10))
+    assert [d.class_id for d in run._detect(blank)] == [0, 1, 2, 3]
 
 
 def test_patrol_locks_sand_edge_direction_and_sprints_continuously(run, blank, camera):
@@ -563,6 +608,7 @@ def test_pier_flank_unstick_backs_out_flanks_inland_and_escalates(run, blank, ca
     assert ("down", ord("A")) in run.adapter.events
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_species_strategy_registry_and_mid_chase_priority_preemption(run, blank, yellow):
     from maapetit.agent.beachcombing.species import get_species_strategy
 
@@ -580,6 +626,7 @@ def test_species_strategy_registry_and_mid_chase_priority_preemption(run, blank,
     assert_single_release(run)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_raised_clawed_lobster_preempts_langoustine_on_first_sighting_without_releasing(run, blank, yellow):
     lang = target(5, y=140)
     clawed = target(9, x=770, y=245)
@@ -686,6 +733,7 @@ def test_pursue_immediately_rechases_when_clamp_misses_nearby_crab(run, blank, y
     assert run.catches == 1
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_catch_releases_held_lmb_when_class9_flickers_to_langoustine(run, blank, yellow):
     # Regression (Round 17): holding MouseLeft from a transient class 9 (clawed_raised) detection
     # and then catching a class 5 (langoustine) on yellow prompt MUST release LMB instead of crashing!
@@ -697,6 +745,7 @@ def test_catch_releases_held_lmb_when_class9_flickers_to_langoustine(run, blank,
     assert run.releases == 1 and run.taps == 0
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_clawed_lobster_never_abandoned_to_distant_crab_on_brief_occlusion(run, blank, yellow):
     # While approaching a clawed lobster (9/7), brief occlusion with a distant crab (1) on screen must NOT
     # switch to the lower-priority crab. Only release the tongs after seeing the lobster again.
@@ -709,6 +758,7 @@ def test_clawed_lobster_never_abandoned_to_distant_crab_on_brief_occlusion(run, 
 
 
 @pytest.mark.parametrize("mode", ["all", "lobster"])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_clawed_lobster_warning_misread_as_langoustine_keeps_lock_and_freezes(run, blank, yellow, camera, mode):
     run.options = beach._Options(target_mode=mode)
     states = []
@@ -734,6 +784,7 @@ def test_clawed_lobster_warning_misread_as_langoustine_keeps_lock_and_freezes(ru
     assert_single_release(run)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_overlapping_langoustine_warning_vetoes_clawed_lobster_motion_only_at_same_location(run, blank, yellow):
     clawed = target(7)
     conflict = target(6, x=645)
@@ -748,6 +799,7 @@ def test_overlapping_langoustine_warning_vetoes_clawed_lobster_motion_only_at_sa
 
 
 @pytest.mark.parametrize("missing", [1, 2, 3])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_occluded_lobster_uses_the_exact_resident_tongs_prompt(run, blank, camera, missing):
     from maapetit.agent.tongs_vision import TongsVision, extract_yellow_catch_candidates
 
@@ -766,6 +818,7 @@ def test_occluded_lobster_uses_the_exact_resident_tongs_prompt(run, blank, camer
 
 
 @pytest.mark.parametrize("case", ["bug", "gold", "rival", "warning", "late", "far"])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_missing_box_never_releases_for_an_unrelated_or_unsafe_prompt(run, blank, yellow, case):
     wrong = yellow
     if case == "bug":
@@ -783,6 +836,7 @@ def test_missing_box_never_releases_for_an_unrelated_or_unsafe_prompt(run, blank
     run.rt.press_key.assert_not_called()
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_lobster_pitch_progresses_from_first_sighting_and_restores_after_clamp(run, blank, yellow, camera):
     observed = []
     positions = [195, 220, 240, 260, 280, 300, 325, 350, 375, 395, 415]
@@ -805,6 +859,7 @@ def test_lobster_pitch_progresses_from_first_sighting_and_restores_after_clamp(r
 
 @pytest.mark.parametrize("kind", [5, 7])
 @pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_sneak_turn_stops_walking_before_yaw(run, blank, yellow, camera, kind, direction):
     off_axis = target(kind, x=640 + direction * 120, y=410)
     held_during_turn = []
@@ -824,6 +879,7 @@ def test_sneak_turn_stops_walking_before_yaw(run, blank, yellow, camera, kind, d
 
 
 @pytest.mark.parametrize("kind", [5, 7])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_lobster_sweep_reacquisition_faces_original_heading_and_rechecks_prompt(run, blank, yellow, kind):
     original = target(kind, y=410)
     shifted = target(kind, x=640 + beach.project_oblique_shift(10, 0)[0], y=410)
@@ -838,6 +894,7 @@ def test_lobster_sweep_reacquisition_faces_original_heading_and_rechecks_prompt(
 
 
 @pytest.mark.parametrize("x,side", [(640, "A"), (630, "D")])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_sideways_peek_cannot_release_until_facing_forward_again(run, blank, yellow, x, side):
     lobster = target(7, x=x, y=410)
     run.detector.detect.side_effect = [[lobster]] * 8 + [[], []] + [[lobster]] * 2
@@ -862,6 +919,7 @@ def test_patrol_has_no_inactivity_timeout_after_three_minutes(run, blank):
 
 
 @pytest.mark.parametrize("kind", [1, 6, 9])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_two_minutes_is_a_per_target_limit_and_only_excludes_the_old_box(run, blank, kind):
     obj = target(kind, y=370)
     run.detector.detect.return_value = [obj]
@@ -882,6 +940,7 @@ def test_two_minutes_is_a_per_target_limit_and_only_excludes_the_old_box(run, bl
     assert run._detect(blank) == [obj, other]
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_timeout_also_breaks_obscured_locked_pose_without_stopping_patrol(run, blank):
     guard = target(9, y=380)
     run.detector.detect.return_value = [guard]
@@ -900,6 +959,7 @@ def test_timeout_also_breaks_obscured_locked_pose_without_stopping_patrol(run, b
     assert run._frame() is blank
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_locked_lobster_holds_through_90_second_occlusion_and_peeks_at_full_pitch(run, blank, yellow):
     lobster = target(7, y=410)
     run.detector.detect.side_effect = [[lobster]] * 8 + [[]] * 42 + [[target(8, x=752, y=404)]] * 2
@@ -941,6 +1001,7 @@ def test_locked_lobster_holds_through_90_second_occlusion_and_peeks_at_full_pitc
 
 
 @pytest.mark.parametrize(("x", "y"), [(671, 308), (859, 265)])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_raised_claws_stay_still_across_loss_and_side_flicker(run, blank, yellow, x, y):
     raised, side = target(9, x=x, y=y), target(7, x=x, y=y)
     run.detector.detect.side_effect = [[raised]] * 9 + [[]] * 32 + [[side]] * 2 + [[raised], [side], [], [side]] + [[side]] * 2
@@ -952,11 +1013,11 @@ def test_raised_claws_stay_still_across_loss_and_side_flicker(run, blank, yellow
 
 
 @pytest.mark.parametrize("raised_in_crop", [True, False])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_side_pose_cannot_override_same_frame_raised_claws(run, yellow, raised_in_crop):
-    run.crop_detector = Mock(ready=True)
     raised, side = target(9), target(7)
     run.detector.detect.side_effect = lambda *a, **kw: [side if raised_in_crop or run.rt.capture.call_count > 4 else raised]
-    run.crop_detector.detect_crop.side_effect = lambda *a, **kw: [
+    run.detector.detect_crop.side_effect = lambda *a, **kw: [
         raised if raised_in_crop and run.rt.capture.call_count <= 4 else side
     ]
     run.rt.capture.return_value = yellow
@@ -967,6 +1028,7 @@ def test_side_pose_cannot_override_same_frame_raised_claws(run, yellow, raised_i
 
 
 @pytest.mark.parametrize("end", ["yellow", "timeout", "raised", "crop_raised", "blocked", "immediate"])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_lowered_during_turn_restores_yaw_then_advances_until_cue_or_two_seconds(run, blank, yellow, end):
     raised = target(9, y=410)
     side = target(7, x=640 + beach.project_oblique_shift(10, 0)[0], y=410)
@@ -977,8 +1039,7 @@ def test_lowered_during_turn_restores_yaw_then_advances_until_cue_or_two_seconds
     ]
     run._search_lane_clear = Mock(side_effect=lambda *a: end != "blocked" or run.rt.capture.call_count < 14)
     if end == "crop_raised":
-        run.crop_detector = Mock(ready=True)
-        run.crop_detector.detect_crop.side_effect = lambda *a, **kw: [raised] if run.rt.capture.call_count >= 15 else []
+        run.detector.detect_crop.side_effect = lambda *a, **kw: [raised] if run.rt.capture.call_count >= 15 else []
     started = None
 
     def capture():
@@ -1022,6 +1083,7 @@ def test_lowered_during_turn_restores_yaw_then_advances_until_cue_or_two_seconds
     assert not any(code in (ord("A"), ord("D"), ord("S")) for _, code in run.adapter.events)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_short_glimpse_during_lateral_search_preserves_the_return_path(run, blank, yellow):
     lobster = target(7, y=415)
     run.detector.detect.side_effect = [[lobster]] * 8 + [[], [], [lobster], [], [], [lobster], [lobster]]
@@ -1032,6 +1094,7 @@ def test_short_glimpse_during_lateral_search_preserves_the_return_path(run, blan
     assert_single_release(run)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_returning_warning_interrupts_first_wide_peek_immediately(run, blank, yellow):
     lobster = target(7, y=415)
     run.detector.detect.side_effect = [[lobster]] * 8 + [[], []] + [[target(9, y=400)]] * 3 + [[lobster]] * 4
@@ -1042,6 +1105,7 @@ def test_returning_warning_interrupts_first_wide_peek_immediately(run, blank, ye
     assert_single_release(run)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_locked_lobster_requires_persistent_uncontested_icon_after_long_occlusion(run, blank, yellow):
     lobster = target(8, y=420)
     # One flash, a rival's icon, two cues to realign, then two new cues after the step.
@@ -1052,6 +1116,7 @@ def test_locked_lobster_requires_persistent_uncontested_icon_after_long_occlusio
     assert_single_release(run)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_locked_warning_and_temporary_overlay_never_release_or_walk(run, blank, yellow):
     raised = target(9, y=380)
     run._blocked.side_effect = [False, False, True, True] + [False] * 39
@@ -1063,6 +1128,7 @@ def test_locked_warning_and_temporary_overlay_never_release_or_walk(run, blank, 
     assert_single_release(run)
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_confirmed_lobster_holds_at_blocked_path_and_resumes_when_clear(run, blank, yellow, monkeypatch):
     guard = target(9, y=180)
     monkeypatch.setattr(beach, "path_hits_deep_ocean", Mock(return_value=True))
@@ -1075,6 +1141,7 @@ def test_confirmed_lobster_holds_at_blocked_path_and_resumes_when_clear(run, bla
 
 
 @pytest.mark.parametrize("blocked_side", ["left", "both", "rock", "ocean", "pier"])
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_full_pitch_sidestep_respects_deep_water_and_reefs(run, blank, blocked_side):
     lock = beach.ClawedLobsterLock(sightings=3, confirmed_at=0.0)
     run._set("primary_action", True)
@@ -1105,6 +1172,7 @@ def test_full_pitch_sidestep_respects_deep_water_and_reefs(run, blank, blocked_s
     assert run._held("primary_action") and not run.adapter.held
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_pier_appearing_between_search_steps_turns_back_early(run, blank):
     lock = beach.ClawedLobsterLock(sightings=3, confirmed_at=0.0)
     run._set("primary_action", True)
@@ -1120,6 +1188,7 @@ def test_pier_appearing_between_search_steps_turns_back_early(run, blank):
     assert run.adapter.events[-2:] == [("down", ord("D")), ("up", ord("D"))]
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_stopping_during_lateral_search_releases_held_tongs_and_movement(run, blank):
     lobster = target(7, y=420)
     run.detector.detect.side_effect = [[lobster]] * 8 + [[], []]
@@ -1139,6 +1208,7 @@ def test_stopping_during_lateral_search_releases_held_tongs_and_movement(run, bl
     run.rt.press_key.assert_not_called()
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_lost_clawed_lobster_cannot_downgrade_or_use_unrelated_prompt(run, blank, yellow):
     run.rt.capture.return_value = yellow
     run.detector.detect.return_value = [target(5, x=1040, y=250)]
@@ -1148,6 +1218,7 @@ def test_lost_clawed_lobster_cannot_downgrade_or_use_unrelated_prompt(run, blank
     run.rt.press_key.assert_not_called()
 
 
+@pytest.mark.usefixtures("enable_lobster_strategies")
 def test_stopping_during_sneak_releases_all_keys(run, blank):
     def stop():
         assert run._held("primary_action")
@@ -1312,9 +1383,7 @@ def test_fish_shadow_overlap_and_coastal_ocean_mask_filter_false_crabs(run, blan
     assert filtered == [real_crab_on_shoal]
 
 
-def test_acquisition_gate_rejects_dry_sand_shells_and_low_conf_junk_while_keeping_lobsters(run, blank):
-    # Regression (Round 23): decorative beach shells on dry sand (class 4 or misread low-conf class 1)
-    # must be rejected, while rare langoustines (5..6) & clawed lobsters (7..9) stay sensitive at 0.25!
+def test_acquisition_gate_rejects_shells_low_conf_junk_and_lobsters(run, blank):
     seg_m = np.full((192, 320), SEG_SHALLOW_SHOAL, dtype=np.uint8)
     seg_m[:, 160:] = SEG_BEACH_SAND  # right half (x >= 640) is dry inland sand with zero water
     run.last_seg_mask = seg_m
@@ -1334,7 +1403,7 @@ def test_acquisition_gate_rejects_dry_sand_shells_and_low_conf_junk_while_keepin
         rare_langoustine,
         rare_clawed,
     ]
-    assert run._detect(blank) == [good_water_crab, rare_langoustine, rare_clawed]
+    assert run._detect(blank) == [good_water_crab]
 
 
 def _seagrass_seg():
@@ -1434,7 +1503,7 @@ def test_stale_sand_direction_cannot_authorize_a_step_and_scan_preserves_locked_
         run._initial_look(grass, blank)
     assert not run._initial_look(grass, blank)
     assert not run.adapter.events and run.patrol_dir == "cw"
-    assert run._scan_retry_at > beach.task_time.monotonic() and run._next_ipc_sync == 0
+    assert run._scan_retry_at > beach.task_time.monotonic()
     assert run.path_memory.detour_rejoin_yaw_deg() is None
     assert run.last_ocean_mask is None and run.last_seg_mask is None
     run.rt.press_key.assert_not_called()
@@ -1533,6 +1602,84 @@ def test_pier_occlusion_keeps_dry_flank_and_heading_until_clear(run, blank, came
     assert run.pier_hits == 1 and run.initial_looks == 0
     assert sum("已沿干沙通过码头" in c.args[0] for c in run.rt.log.call_args_list) == 1
     camera.assert_not_called()
+
+
+def _pier_verge():
+    # A large pier roof in the upper frame, grass just under the boots and a
+    # strip of sand beside the left boot leading into a wide clear lane.
+    pier = np.zeros((720, 1280), dtype=np.uint8)
+    pier[:266, :830] = 255
+    edge = np.full((192, 320), SEG_OTHER, dtype=np.uint8)
+    edge[80:132, 100:250] = SEG_BEACH_SAND
+    edge[126:144, 110:140] = SEG_BEACH_SAND
+    edge[80:130, 140:180] = SEG_OTHER
+    return pier, edge
+
+
+@pytest.mark.parametrize("patrol_dir,inland", [("cw", "D"), ("ccw", "A")])
+def test_distant_pier_verge_returns_to_sand_before_diagonal_bypass(run, blank, camera, patrol_dir, inland):
+    run.patrol_dir = patrol_dir
+    pier, edge = _pier_verge()
+    if patrol_dir == "ccw":
+        edge, pier = edge[:, ::-1].copy(), pier[:, ::-1].copy()
+    assert not beach.is_beach_underfoot(edge)
+    assert not beach.pier_sand_flank(edge, pier, patrol_dir)
+    empty = np.zeros_like(pier)
+    sand = np.full_like(edge, SEG_BEACH_SAND)
+    sequence = [(pier, edge)] * 3 + [(pier, sand)] * 4 + [(empty, sand)] * 28
+    run.pier_segmenter = Mock(ready=True)
+    run.pier_segmenter.segment.side_effect = [
+        SimpleNamespace(pier_mask=p, ocean_mask=empty) for p, _ in sequence
+    ]
+    run.segmenter.segment.side_effect = [SimpleNamespace(mask=m) for _, m in sequence]
+    run.rt.capture.side_effect = [blank] * len(sequence) + [TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    assert run.adapter.events[:3] == [("down", ord("W")), ("down", ord(inland)), ("up", ord(inland))]
+    assert ("down", 160) not in run.adapter.events
+    assert run.pier_hits == 1 and run.initial_looks == 0
+    assert any("已沿干沙通过码头" in c.args[0] for c in run.rt.log.call_args_list)
+    camera.assert_not_called()
+
+
+@pytest.mark.parametrize("hazard", ["timeout", "pier", "ocean", "deep", "grass"])
+def test_pier_verge_probe_is_bounded_and_rechecks_near_path(run, blank, camera, hazard):
+    run.patrol_dir = "cw"
+    pier, edge = _pier_verge()
+    wall, ocean, terrain = pier.copy(), np.zeros_like(pier), edge.copy()
+    if hazard == "pier":
+        wall[400:420, 530:750] = 255
+    elif hazard == "ocean":
+        ocean[400:510, 530:750] = 255
+    elif hazard == "deep":
+        terrain[103:133, 130:190] = SEG_DEEP_OCEAN
+    elif hazard == "grass":
+        terrain[126:] = SEG_OTHER
+    clear = SimpleNamespace(pier_mask=pier, ocean_mask=np.zeros_like(pier))
+    blocked = SimpleNamespace(pier_mask=wall, ocean_mask=ocean)
+    run.pier_segmenter = Mock(ready=True)
+    run.pier_segmenter.segment.side_effect = [clear] * 2 + [blocked] * 12
+    run.segmenter.segment.side_effect = [SimpleNamespace(mask=edge)] * 2 + [SimpleNamespace(mask=terrain)] * 12
+    run.rt.capture.side_effect = [blank] * 14 + [TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    assert run.adapter.events == [("down", ord("W")), ("up", ord("W"))]
+    assert run.pier_hits == 1 and run.initial_looks == 0
+    camera.assert_not_called()
+
+
+def test_impassable_pier_cannot_reset_lost_route_counter_forever(run, blank):
+    run.patrol_dir = "cw"
+    pier, edge = _pier_verge()
+    edge.fill(SEG_OTHER)
+    run.pier_segmenter = Mock(ready=True)
+    run.pier_segmenter.segment.return_value = SimpleNamespace(pier_mask=pier, ocean_mask=np.zeros_like(pier))
+    run.segmenter.segment.return_value = SimpleNamespace(mask=edge)
+    run.rt.capture.side_effect = [blank] * 4 + [TaskStopped("end")]
+    with pytest.raises(TaskStopped, match="end"):
+        run._patrol()
+    assert not run.adapter.events
+    assert run.pier_hits == 0 and run.initial_looks == 1
 
 
 def test_unconfirmed_route_cannot_restart_scan_on_every_frame(run, blank, camera):
@@ -1635,13 +1782,46 @@ def test_escape_obstacle_loop_restores_cruise_heading_and_clears_sand_side(run, 
     assert run.path_memory.detour_grace_active(beach.task_time.monotonic() + 1.5)
 
 
+@pytest.mark.parametrize("width,height,vertical,horizontal", [
+    (1280, 720, 1.0, 1.0), (1152, 720, 0.9, 1.0), (1680, 720, 1.0, 1280 / 1680),
+])
+def test_patrol_and_chase_use_runtime_viewport_on_every_frame(run, width, height, vertical, horizontal):
+    controller = SimpleNamespace(
+        post_screencap=Mock(return_value=Mock(succeeded=True)),
+        cached_image=np.full((height, width, 3), 80, dtype=np.uint8),
+    )
+    context = SimpleNamespace(get_node_data={}.get, tasker=SimpleNamespace(controller=controller, stopping=False))
+    run.rt = beach.Runtime(context)
+    for tick, in_chase in enumerate((False, True, True, False), start=1):
+        controller.cached_image.fill(80 + tick)
+        frame = run._frame(in_chase=in_chase)
+        assert frame.shape == (720, 1280, 3) and frame[0, 0, 0] == 80 + tick
+        assert run.rt.capture_vertical_scale == pytest.approx(vertical)
+        assert run.rt.capture_horizontal_scale == pytest.approx(horizontal)
+        assert run.network.check_and_recover.call_args.args[1] is frame
+    assert controller.post_screencap.call_count == run.network.check_and_recover.call_count == 4
+
+
+def test_old_draft_parameters_cannot_override_bundled_models_or_global_backend(monkeypatch):
+    params = {"model_path": "outside/resources.onnx", "use_dml": True}
+    assert beach._Options.parse(params) == beach._Options.parse({})
+    detector, segmenter = Mock(), Mock(return_value=None)
+    monkeypatch.setattr(beach, "Runtime", Mock())
+    monkeypatch.setattr(beach, "get_beach_detector", detector)
+    monkeypatch.setattr(beach, "get_beach_segmenter", segmenter)
+    action = beach.BeachcombingAction()
+    assert action.run.__wrapped__(action, Mock(), SimpleNamespace(custom_action_param=params)) is False
+    detector.assert_called_once_with()
+    segmenter.assert_called_once_with()
+
+
 def test_network_recovery_and_vitality_stop(run, blank):
     run.network.check_and_recover.return_value = NetworkRecovered(blank, 1)
     with pytest.raises(beach._Rescan):
-        run._pursue(target(9), blank)
+        run._pursue(target(1), blank)
     run.network.check_and_recover.return_value = NetworkStopped(blank)
     with pytest.raises(TaskStopped):
-        run._pursue(target(9), blank)
+        run._pursue(target(1), blank)
     run.rt.ocr.return_value = [OCRHit("联机生机值已耗尽", (420, 160, 210, 24))]
     with pytest.raises(beach._Abort, match="生机值"):
         run._status(blank)

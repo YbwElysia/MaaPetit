@@ -24,58 +24,6 @@
         }
       }
     },
-    "Beachcombing_TargetMode": {
-      "type": "select",
-      "label": "$option.Beachcombing_TargetMode.label",
-      "description": "$option.Beachcombing_TargetMode.description",
-      "default_case": "all",
-      "cases": [
-        {
-          "name": "all",
-          "label": "$option.Beachcombing_TargetMode.case.all",
-          "pipeline_override": {
-            "MaaPetit_Beachcombing": {
-              "custom_action_param": {
-                "target_mode": "all"
-              }
-            }
-          }
-        },
-        {
-          "name": "small",
-          "label": "$option.Beachcombing_TargetMode.case.small",
-          "pipeline_override": {
-            "MaaPetit_Beachcombing": {
-              "custom_action_param": {
-                "target_mode": "small"
-              }
-            }
-          }
-        },
-        {
-          "name": "lobster",
-          "label": "$option.Beachcombing_TargetMode.case.lobster",
-          "pipeline_override": {
-            "MaaPetit_Beachcombing": {
-              "custom_action_param": {
-                "target_mode": "lobster"
-              }
-            }
-          }
-        },
-        {
-          "name": "langoustine",
-          "label": "$option.Beachcombing_TargetMode.case.langoustine",
-          "pipeline_override": {
-            "MaaPetit_Beachcombing": {
-              "custom_action_param": {
-                "target_mode": "langoustine"
-              }
-            }
-          }
-        }
-      ]
-    },
     "Beachcombing_PatrolDirection": {
       "type": "select",
       "label": "$option.Beachcombing_PatrolDirection.label",
@@ -201,36 +149,6 @@
         }
       }
     },
-    "Beachcombing_UseDML": {
-      "type": "switch",
-      "label": "$option.Beachcombing_UseDML.label",
-      "description": "$option.Beachcombing_UseDML.description",
-      "default_case": "Yes",
-      "cases": [
-        {
-          "name": "Yes",
-          "label": "$option.common.on",
-          "pipeline_override": {
-            "MaaPetit_Beachcombing": {
-              "custom_action_param": {
-                "use_dml": true
-              }
-            }
-          }
-        },
-        {
-          "name": "No",
-          "label": "$option.common.off",
-          "pipeline_override": {
-            "MaaPetit_Beachcombing": {
-              "custom_action_param": {
-                "use_dml": false
-              }
-            }
-          }
-        }
-      ]
-    },
     "Beachcombing_Debug": {
       "type": "switch",
       "label": "$option.Beachcombing_Debug.label",
@@ -279,12 +197,10 @@
       ],
       "option": [
         "Beachcombing_MaxCatches",
-        "Beachcombing_TargetMode",
         "Beachcombing_PatrolDirection",
         "Beachcombing_AutoEat",
         "Beachcombing_RecordHarvest",
         "Beachcombing_Confidence",
-        "Beachcombing_UseDML",
         "Beachcombing_Debug"
       ]
     }

@@ -534,10 +534,36 @@ def pier_sand_flank(
     side = slice(88, 138) if patrol_dir == "ccw" else slice(182, 232)
     lane = m[117:154, side]
     wall = pier[117:154, side]
+    sand = (lane == SEG_BEACH_SAND) & ~wall
     return bool(
-        np.mean((lane == SEG_BEACH_SAND) & ~wall) >= 0.50
+        np.mean(sand) >= 0.50 and np.mean(sand[18:]) >= 0.50
         and np.mean(wall | (lane == SEG_DEEP_OCEAN)) < 0.12
     )
+
+
+def pier_forward_sand(
+    seg_mask: Frame | None, pier_mask: Frame | None, ocean_mask: Frame | None,
+) -> bool:
+    """Check the short sand lane in front of a distant pier, even from the grass boundary."""
+    if seg_mask is None or not seg_mask.size or pier_mask is None or not pier_mask.size:
+        return False
+    m = cv2.resize(seg_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST)
+    blocked = cv2.resize(pier_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST) > 0
+    blocked |= m == SEG_DEEP_OCEAN
+    if ocean_mask is not None and ocean_mask.size:
+        blocked |= cv2.resize(ocean_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST) > 0
+    # The upper pier roof can fill the frame without obstructing the boots.
+    # Reject both a broad obstacle and a thin railing crossing the near path.
+    front = blocked[92:142, 130:190]
+    if np.mean(front) >= 0.08 or np.max(np.mean(front, axis=1)) >= 0.35:
+        return False
+    sand = (m == SEG_BEACH_SAND) & ~blocked
+    # Ignore the avatar in the middle. Both wings need dry ground and the sand
+    # must reach at least one boot, so a distant patch across grass cannot win.
+    left = np.mean(sand[100:132, 120:140])
+    right = np.mean(sand[100:132, 180:200])
+    beside_boot = max(np.mean(sand[126:144, 114:138]), np.mean(sand[126:144, 182:206]))
+    return bool(min(left, right) >= 0.40 and (left + right) / 2 >= 0.65 and beside_boot >= 0.50)
 
 
 @dataclass(frozen=True)
@@ -558,6 +584,7 @@ def compute_pier_bypass_step(
     ground_clear: bool,
     side_clear: bool,
     back_clear: bool,
+    sand_ahead: bool = False,
 ) -> PierBypassStep:
     """Keep the shoreline heading and sidestep around the inland end of the ramp."""
     left = patrol_dir == "ccw"
@@ -568,8 +595,12 @@ def compute_pier_bypass_step(
         pier_obs.near_feet_px >= 4500 or pier_obs.ahead_px >= 55000
     )
     if blocking and isinstance(pier_obs, PierDetected):
-        # A central railing blocks W. Once the ramp is off-centre there is room for a diagonal.
         central = pier_obs.pier_left_x < 680 if left else pier_obs.pier_right_x > 600
+        if sand_ahead:
+            # At the grass edge step straight back onto sand. Only add the
+            # inland key while both the forward and sideways lanes are clear.
+            keys = ("forward", side) if central and ground_clear and side_clear else ("forward",)
+            return PierBypassStep(True, keys)
         if side_clear and (central or not ground_clear or pier_obs.near_feet_px >= 4500):
             keys = (side,) if central or not ground_clear else ("forward", side)
             return PierBypassStep(True, keys)
