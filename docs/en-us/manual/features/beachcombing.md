@@ -9,6 +9,8 @@ The patrol catches **shrimp, crabs (including hermit crabs), sea urchins, langou
 3. Leave **Shoreline Patrol Direction** on **Auto Detect** or choose a direction. A clockwise patrol keeps the sea on the left. A counterclockwise patrol keeps it on the right.
 4. Set **Catch Limit** and start the task. Keep the game in the foreground. By default the task stops after 20 confirmed catches. Misses do not count.
 
+![Beachcombing settings for catch limit, patrol direction and harvest statistics](../../../images/beachcombing/guide-en.png)
+
 The patrol equips the tongs and follows the coastal fishing route from above. It keeps looking for seafood while walking, turning, passing piers and finding its way back to the outer edge. If it spots a target from above, it stops and raises the camera to confirm the sighting. When looking for open water at eye level, it can start chasing a confirmed target immediately.
 
 After about five seconds of travel on a clear stretch, it stops and looks straight ahead at eye level. It scans while turning about 90° toward the flats over roughly one second. It looks left when the sea is on the right and right when the sea is on the left. The patrol pursues targets as soon as it identifies them. For langoustines and lobsters, it holds the left mouse button to sneak and waits for the yellow tongs icon before catching. If a nearby langoustine keeps facing the character without a yellow icon, the patrol takes one short step after every three seconds at rest, provided the path is clear. It stays still when a clawed lobster raises its claws.
