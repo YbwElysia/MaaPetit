@@ -81,8 +81,8 @@
               "file": "manual/features/beachcombing.md",
               "title": { "zh-cn": "海岸巡逻自动赶海", "en-us": "Coastal Patrol Auto-Beachcombing" },
               "description": {
-                "zh-cn": "在沙滩开始巡逻，捕捉普通虾、蟹和海胆，查看赶海轨迹与收获。",
-                "en-us": "Start a beach patrol for shrimp, crabs and sea urchins, follow its route and review catches."
+                "zh-cn": "沿浅滩外沿巡逻，捕捉虾、蟹、海胆和龙虾，查看收获与停止原因。",
+                "en-us": "Patrol the outer edge of the shallows for shrimp, crabs, sea urchins and lobsters. Review catches and stop reasons."
               }
             },
             {

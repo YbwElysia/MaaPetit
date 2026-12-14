@@ -49,6 +49,7 @@ class SpeciesStrategy(ABC):
     allow_rechase: bool = True
     allow_lookback: bool = True
     uses_release_catch: bool = False
+    prompt_sufficient: bool = False
 
     def should_brake_on_entry(self, target: BeachDetection, *, prompt_visible: bool) -> bool:
         """Whether entering pursuit on this target should immediately stop movement & drop sprint."""
@@ -99,7 +100,7 @@ class LobsterStrategy(SpeciesStrategy):
         # The controller rejects ambiguous icons during a sweep and verifies persistent
         # prompts after a long occlusion. The warning check above always wins.
         visible_or_occluded = ctx.misses == 0 or ctx.occluded_by_player
-        ready = ctx.prompt_visible and close_enough and visible_or_occluded
+        ready = ctx.prompt_visible and (self.prompt_sufficient or (close_enough and visible_or_occluded))
         return SpeciesDecision(
             action="catch_release" if ready else "approach",
             move_mode="sneak",

@@ -1,23 +1,4 @@
 export default {
-  beachRoute: {
-    title: '해변 채집 경로',
-    empty: '채집을 시작하면 자동으로 기록됩니다',
-    all: '전체 경로',
-    recent: '최근 60초',
-    patrol: '순찰',
-    chase: '추적',
-    detour: '우회',
-    start: '시작점',
-    current: '현재 위치',
-    stalled: '정체 의심 지점',
-    orientation: '시작 방향',
-    relative: '추정 상대 위치',
-    idle: '정지',
-    checking: '이동 확인 중',
-    uncertain: '지면이 불분명하여 기록 일시 중지',
-    previous: '지난 기록',
-    paused: '업데이트 대기',
-  },
   handbook: {
     advancedIslet: "고급",
     notVisited: "미방문",

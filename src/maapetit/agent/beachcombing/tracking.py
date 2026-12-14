@@ -5,11 +5,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 import math
 
+import cv2
 import numpy as np
 
 from maapetit.agent.beachcombing_ai import BeachDetection
 from maapetit.agent.coastal_vision import PLAYER_SCREEN_CENTER
 from maapetit.agent.game_view import REFERENCE_SIZE
+from maapetit.agent.img_types import Frame
 
 
 LANGOUSTINE_FRONT = 6
@@ -17,18 +19,16 @@ CLAWED_FRONT = 8
 CLAWED_RAISED = 9
 LANGOUSTINE = frozenset((5, LANGOUSTINE_FRONT))
 CLAWED_LOBSTER = frozenset((7, CLAWED_FRONT, CLAWED_RAISED))
+SPINY_LOBSTER = 10
+LOBSTERS = CLAWED_LOBSTER | LANGOUSTINE | {SPINY_LOBSTER}
 LOBSTER_WARNINGS = frozenset((LANGOUSTINE_FRONT, CLAWED_RAISED))
 SMALL_SEAFOOD = frozenset((0, 1, 2, 3, 4))  # shrimp, crab, hermit crab, urchin, shell
 FLEEING_SMALL = frozenset((0, 1, 2))        # fast fleeing small seafood -> Lead Intercept
+CRABS = frozenset((1, 2))                  # crab and hermit crab
 
-# Keep the model's pose IDs for tracking tests. Only these entries can start
-# or interrupt an automatic chase. A shell (4) is not a v1 target.
-PATROL_TARGETS = frozenset((
-    *FLEEING_SMALL, 3,  # Shrimp, crabs (including hermit crabs), sea urchins.
-    # *CLAWED_LOBSTER,  # Re-enable after validating the hold/release sequence.
-    # *LANGOUSTINE,
-))
-_CATCHABLE = SMALL_SEAFOOD | LANGOUSTINE | CLAWED_LOBSTER
+# Shells, unknown objects, fish shadows and reefs cannot start or interrupt a chase.
+PATROL_TARGETS = FLEEING_SMALL | {3} | LOBSTERS
+_CATCHABLE = SMALL_SEAFOOD | LOBSTERS
 _MIN_IOU = 0.25
 _MAX_PROJECTION = REFERENCE_SIZE[0] / 3 + 30.0
 _MAX_RESIDUAL = 125.0
@@ -42,13 +42,15 @@ def is_patrol_target(class_id: int) -> bool:
 
 
 def target_priority(class_id: int) -> int:
-    """Lower tiers win, in order of 螯龙虾, 海螯虾, small seafood."""
+    """Lower tiers win, in order of 螯龙虾, 海螯虾, 龙虾, small seafood."""
     if class_id in CLAWED_LOBSTER:
         return 0
     if class_id in LANGOUSTINE:
         return 1
-    if class_id in SMALL_SEAFOOD:
+    if class_id == SPINY_LOBSTER:
         return 2
+    if class_id in SMALL_SEAFOOD:
+        return 3
     return 99
 
 
@@ -285,7 +287,7 @@ def desired_overhead_pitch(
         return 0
     if target_overlaps_player(target, vertical_scale=vertical_scale):
         return max_dy
-    if target.class_id in CLAWED_LOBSTER or target.class_id in LANGOUSTINE:
+    if target.class_id in LOBSTERS:
         # Start before the animal reaches the character's head. Undo the apparent upward
         # displacement caused by earlier pitch steps so the lift doesn't stall halfway.
         cy -= project_oblique_shift(0.0, chase_dy, vertical_scale=vertical_scale)[1]
@@ -425,6 +427,59 @@ def match_target(
                 best_dist = d_proj
                 best = current
     return best
+
+
+def match_crab_after_turn(
+    previous: BeachDetection, detections: Iterable[BeachDetection], shift: tuple[float, float],
+) -> BeachDetection | None:
+    """Bridge a crab/hermit label change only at an isolated, projected sighting after a turn."""
+    if previous.class_id not in CRABS or abs(shift[0]) < 60.0:
+        return None
+    crabs = [d for d in detections if d.class_id in CRABS]
+    if len(crabs) != 1 or crabs[0].class_id == previous.class_id or crabs[0].confidence < 0.45:
+        return None
+    x, y = previous.center
+    px = x + max(-_MAX_PROJECTION, min(_MAX_PROJECTION, shift[0]))
+    cx, cy = crabs[0].center
+    if abs(cy - y - shift[1]) > 46.0 or abs(cx - px) > 72.0:
+        return None
+    return crabs[0]
+
+
+def track_crab_patch(
+    reference: Frame, frame: Frame, previous: BeachDetection, shift: tuple[float, float],
+) -> BeachDetection | None:
+    """Locate a single distinctive crab between full detections. Never chain patch matches."""
+    if reference is frame or reference.shape != frame.shape or previous.class_id not in CRABS:
+        return None
+    height, width = frame.shape[:2]
+    x0, y0, x1, y1 = map(round, previous.box)
+    w, h = x1 - x0, y1 - y0
+    if not (18 <= w <= 112 and 14 <= h <= 96 and 0 <= x0 and x1 <= width and 80 <= y0 and y1 <= height):
+        return None
+    patch = reference[y0:y1, x0:x1]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    if float(gray.std()) < 10.0:
+        return None
+    # Allow a delayed render anywhere between the old and projected box.
+    dx = round(max(-_MAX_PROJECTION, min(_MAX_PROJECTION, shift[0])))
+    dy = round(shift[1])
+    left, right = max(0, x0 + min(0, dx) - 110), min(width, x1 + max(0, dx) + 110)
+    top, bottom = max(80, y0 + min(0, dy) - 72), min(height, y1 + max(0, dy) + 72)
+    region = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+    scores = cv2.matchTemplate(region, gray, cv2.TM_CCOEFF_NORMED)
+    _, score, _, (u, v) = cv2.minMaxLoc(scores)
+    if score < 0.84:
+        return None
+    scores[max(0, v - h // 2):v + h // 2 + 1, max(0, u - w // 2):u + w // 2 + 1] = -1
+    if float(scores.max()) > score - 0.10:
+        return None
+    x, y = left + u, top + v
+    if abs(x - x0) < 2 and abs(y - y0) < 2 and abs(dx) > 45:
+        return None
+    if float(cv2.absdiff(patch, frame[y:y + h, x:x + w]).mean()) > 22.0:
+        return None
+    return BeachDetection(previous.class_id, previous.confidence, (x, y, x + w, y + h))
 
 
 def reacquire_fast_target(
@@ -712,7 +767,7 @@ def compute_chase_steering(
     escape_dir: float = 0.0,
     last_angle: float = 0.0,
 ) -> ChaseSteering:
-    """Compute pitch-coupled Perspective-to-TopDown Jacobian steering & Arrival/Strafe envelope."""
+    """Aim the camera at the measured box. Only footwork uses the intercept point."""
     ax, ay = float(aim_xy[0]), float(aim_xy[1])
     tx, ty = float(target_xy[0]), float(target_xy[1])
     err_x = ax - PLAYER_SCREEN_CENTER[0]
@@ -723,14 +778,14 @@ def compute_chase_steering(
 
     topdown = max(0.0, min(1.0, float(chase_dy) / max(1.0, float(max_dy))))
 
-    cam_angle = math.degrees(math.atan2(err_x, 760.0))
-    if ahead < 180.0 and abs(err_x) > 85.0:
-        ground_angle = math.degrees(math.atan2(err_x, max(95.0, ahead * 1.45)))
+    cam_angle = math.degrees(math.atan2(raw_err_x, 760.0))
+    if raw_ahead < 180.0 and abs(raw_err_x) > 85.0:
+        ground_angle = math.degrees(math.atan2(raw_err_x, max(95.0, raw_ahead * 1.45)))
         oblique_angle = 0.55 * ground_angle + 0.45 * cam_angle
     else:
         oblique_angle = cam_angle
 
-    polar_angle = math.degrees(math.atan2(err_x, max(95.0, ahead * 1.15)))
+    polar_angle = math.degrees(math.atan2(raw_err_x, max(95.0, raw_ahead * 1.15)))
     radial_damp = min(1.0, max(0.35, radial / 155.0))
     topdown_angle = polar_angle * (0.62 * radial_damp)
 

@@ -322,7 +322,7 @@ class TestBeachTracking(unittest.TestCase):
         self.assertTrue(vision.is_near_level_target(_target(3, y=422), vertical_scale=0.9))
 
     def test_nearest_target_and_ignore_list(self) -> None:
-        ignored = [_target(c) for c in (10, 11, 12, 13, 14)]
+        ignored = [_target(c) for c in (11, 12, 13, 14)]
         self.assertIsNone(vision.select_target(ignored))
         self.assertIsNone(vision.select_target([]))
         for hit in ignored:
@@ -332,6 +332,16 @@ class TestBeachTracking(unittest.TestCase):
             near = _target(c, 660, 415, score=0.3)
             far = _target(1, 640, 360, score=0.99)
             self.assertIs(vision.select_target([*ignored, far, near]), near)
+
+    def test_spiny_lobster_is_trackable_and_yields_to_pose_aware_lobsters(self) -> None:
+        spiny = _target(10, 640, 420)
+        self.assertIs(vision.match_target(spiny, [spiny]), spiny)
+        self.assertTrue(vision.in_catch_zone(spiny))
+        self.assertIs(vision.select_target([_target(1), spiny]), spiny)
+        for kind in (5, 6, 7, 8, 9):
+            other = _target(kind)
+            self.assertIsNone(vision.match_target(spiny, [other]))
+            self.assertIs(vision.select_target([other, spiny]), other)
 
     def test_pose_transitions_keep_species_separate(self) -> None:
         self.assertEqual(vision.LANGOUSTINE, {5, 6})
@@ -457,9 +467,9 @@ class TestBeachTracking(unittest.TestCase):
         orb.reset(10.8, apply_cooldown=False)
         self.assertFalse(orb.maybe_start([reef_det], m_sea_right, "ccw", now=12.0))
 
-    def test_v1_excluded_classes_cannot_be_selected_or_interrupt_a_chase(self) -> None:
+    def test_excluded_classes_cannot_be_selected_or_interrupt_a_chase(self) -> None:
         crab_near = _target(1, x=640, y=460, score=0.95)
-        for kind in range(4, 15):
+        for kind in (4, 11, 12, 13, 14):
             other = _target(kind, x=640, y=415, score=0.99)
             self.assertIsNone(vision.select_target([other]))
             self.assertIs(vision.select_target([other, crab_near]), crab_near)

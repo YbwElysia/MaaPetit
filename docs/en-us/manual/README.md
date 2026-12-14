@@ -33,7 +33,7 @@ Read the first two pages once during initial setup, then jump straight to the fe
 | [Features & Task Queue](features/README.md) | Built-in presets, single-task controls, special actions, auto launch/close, scheduled runs, and webhooks |
 | [Daily Claims & Auto-Navigation](features/daily.md) | Mailbox, Event Center, Loomi Footprints, Encyclopedia, Galactic Bazaar daily social, gift codes, and 3D navigation |
 | [Auto-Fishing](features/fishing.md) | Coastal patrol, pond routes, and Bazaar bridge fishing modes, golden-rim filtering, radiant catches, and auto-eat |
-| [Coastal Patrol Auto-Beachcombing](features/beachcombing.md) | Choose a direction, catch shrimp, crabs and sea urchins, and review the route and catches |
+| [Coastal Patrol Auto-Beachcombing](features/beachcombing.md) | Choose a patrol direction, catch shrimp, crabs, sea urchins and lobsters, and check catches and stop reasons |
 | [Auto-Cooking](features/cooking.md) | Continuous stovetop cooking with configurable ingredient quality ranges and confirmation handling |
 | [Auto Tree Chopping](features/tree-chopping.md) | Chops trees along a white-line route; route layout and options |
 | [Resident Assist (11 Items)](features/resident-assist.md) | Background helpers for manual play, global hotkeys, Neighbor menu protection, and 3-toggle pickup filters |

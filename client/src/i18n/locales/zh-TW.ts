@@ -1,23 +1,4 @@
 export default {
-  beachRoute: {
-    title: '趕海軌跡',
-    empty: '開始趕海後自動繪製',
-    all: '全程',
-    recent: '最近 60 秒',
-    patrol: '巡邏',
-    chase: '追捕',
-    detour: '繞障',
-    start: '起點',
-    current: '目前位置',
-    stalled: '疑似卡點',
-    orientation: '起步朝向',
-    relative: '相對位置估算',
-    idle: '已停步',
-    checking: '確認移動中',
-    uncertain: '地面不清，暫停計入位移',
-    previous: '上次趕海',
-    paused: '等待更新',
-  },
   handbook: {
     advancedIslet: "進階",
     notVisited: "未探訪",

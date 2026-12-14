@@ -1,23 +1,4 @@
 export default {
-  beachRoute: {
-    title: 'Beachcombing route',
-    empty: 'Drawn automatically when beachcombing starts',
-    all: 'Full route',
-    recent: 'Last 60 s',
-    patrol: 'Patrol',
-    chase: 'Chase',
-    detour: 'Detour',
-    start: 'Start',
-    current: 'Position',
-    stalled: 'Possible stalls',
-    orientation: 'Initial heading',
-    relative: 'Estimated relative position',
-    idle: 'Stopped',
-    checking: 'Checking motion',
-    uncertain: 'Ground unclear, tracking paused',
-    previous: 'Last run',
-    paused: 'Awaiting update',
-  },
   handbook: {
     advancedIslet: "Advanced",
     notVisited: "Not Visited",

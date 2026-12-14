@@ -455,6 +455,16 @@ class ShoreHint:
     kind: str
 
 
+def sunset_sand_hint(m: Frame, frame: Frame, ocean_mask: Frame | None = None) -> MaskBool:
+    """Weak colour cue for direction only. It never marks ground as walkable."""
+    small = cv2.resize(frame, (_SEG_W, _SEG_H), interpolation=cv2.INTER_AREA)
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)
+    pink = cv2.inRange(lab, np.array([115, 140, 100], np.uint8), np.array([198, 158, 120], np.uint8)) > 0
+    if ocean_mask is not None and ocean_mask.size:
+        pink &= cv2.resize(ocean_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST) == 0
+    return pink & (m == SEG_OTHER)
+
+
 def shore_recovery_hint(
     seg_mask: Frame | None,
     frame: Frame | None,
@@ -481,12 +491,7 @@ def shore_recovery_hint(
     # Weak sunset colour evidence can steer a short probe only. Never relabel ground for sprint or pursuit.
     sand = (m == SEG_BEACH_SAND) & ~deep
     if frame is not None and frame.ndim == 3 and frame.size and frame.shape[2] == 3:
-        small = cv2.resize(frame, (_SEG_W, _SEG_H), interpolation=cv2.INTER_AREA)
-        lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)
-        pink = cv2.inRange(lab, np.array([115, 140, 100], np.uint8), np.array([198, 158, 120], np.uint8)) > 0
-        if ocean_mask is not None and ocean_mask.size:
-            pink &= cv2.resize(ocean_mask, (_SEG_W, _SEG_H), interpolation=cv2.INTER_NEAREST) == 0
-        sand |= pink & (m == SEG_OTHER)
+        sand |= sunset_sand_hint(m, frame, ocean_mask)
     water = deep | (m == SEG_SHALLOW_SHOAL)
     if score_coastal_water_view(m, ocean_mask=ocean_mask) == 0:
         water = deep

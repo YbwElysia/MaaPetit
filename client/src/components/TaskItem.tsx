@@ -1,8 +1,6 @@
 import { useAccountStateStore, periodCompleted, periodTaskLabel, crownTargetStars, crownProgress } from '@/stores/accountStateStore';
 import { summarizeRedeemCodes, useRedeemCodesStore } from '@/stores/redeemCodesStore';
 import { RedeemCodesPanel } from './RedeemCodesPanel';
-import { BeachRoutePanel } from './BeachRoutePanel';
-import { isTauri } from '@/utils/paths';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';
@@ -2291,10 +2289,6 @@ export function TaskDetailPanel({
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{incompatibleReasons.join(', ')}</span>
           </div>
-        )}
-
-        {task.taskName === 'beachcombing' && isTauri() && (
-          <BeachRoutePanel active={isInstanceRunning && taskRunStatus === 'running'} />
         )}
 
         {/* Chapter 8 Mode 1: Zero-indent elevated white option card (.mp-card) */}
